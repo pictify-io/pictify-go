@@ -1,0 +1,428 @@
+// Package pictify provides a Go client for the Pictify API.
+//
+// Pictify enables you to generate images from HTML templates programmatically.
+//
+// Example:
+//
+//	client := pictify.NewClient("your-api-key")
+//
+//	result, err := client.Render(ctx, &pictify.RenderOptions{
+//	    TemplateID: "your-template-id",
+//	    Variables: map[string]interface{}{
+//	        "title": "Hello World",
+//	    },
+//	})
+//	if err != nil {
+//	    log.Fatal(err)
+//	}
+//	fmt.Println(result.ImageURL)
+package pictify
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+)
+
+// ImageFormat represents the output format for rendered images.
+type ImageFormat string
+
+const (
+	FormatPNG  ImageFormat = "png"
+	FormatJPG  ImageFormat = "jpg"
+	FormatJPEG ImageFormat = "jpeg"
+	FormatWebP ImageFormat = "webp"
+	FormatGIF  ImageFormat = "gif"
+	FormatPDF  ImageFormat = "pdf"
+)
+
+// DefaultBaseURL is the default Pictify API endpoint.
+const DefaultBaseURL = "https://api.pictify.io/v1"
+
+// DefaultTimeout is the default request timeout.
+const DefaultTimeout = 30 * time.Second
+
+// Client is the Pictify API client.
+type Client struct {
+	apiKey     string
+	baseURL    string
+	httpClient *http.Client
+	maxRetries int
+}
+
+// ClientOption is a function that configures a Client.
+type ClientOption func(*Client)
+
+// WithBaseURL sets a custom base URL for the API.
+func WithBaseURL(url string) ClientOption {
+	return func(c *Client) {
+		c.baseURL = url
+	}
+}
+
+// WithHTTPClient sets a custom HTTP client.
+func WithHTTPClient(client *http.Client) ClientOption {
+	return func(c *Client) {
+		c.httpClient = client
+	}
+}
+
+// WithTimeout sets the request timeout.
+func WithTimeout(timeout time.Duration) ClientOption {
+	return func(c *Client) {
+		c.httpClient.Timeout = timeout
+	}
+}
+
+// WithMaxRetries sets the maximum number of retries.
+func WithMaxRetries(retries int) ClientOption {
+	return func(c *Client) {
+		c.maxRetries = retries
+	}
+}
+
+// NewClient creates a new Pictify client.
+func NewClient(apiKey string, opts ...ClientOption) *Client {
+	c := &Client{
+		apiKey:  apiKey,
+		baseURL: DefaultBaseURL,
+		httpClient: &http.Client{
+			Timeout: DefaultTimeout,
+		},
+		maxRetries: 3,
+	}
+
+	for _, opt := range opts {
+		opt(c)
+	}
+
+	return c
+}
+
+// RenderOptions contains the parameters for rendering an image.
+type RenderOptions struct {
+	// TemplateID is the ID of the template to render (required).
+	TemplateID string `json:"template_id"`
+
+	// Variables are the template variables to inject.
+	Variables map[string]interface{} `json:"variables,omitempty"`
+
+	// Format is the output format (default: png).
+	Format ImageFormat `json:"format,omitempty"`
+
+	// Width is the output width in pixels.
+	Width int `json:"width,omitempty"`
+
+	// Height is the output height in pixels.
+	Height int `json:"height,omitempty"`
+
+	// Download returns image bytes instead of URL.
+	Download bool `json:"download,omitempty"`
+
+	// DeviceScaleFactor is the scale factor for retina images (default: 1.0).
+	DeviceScaleFactor float64 `json:"device_scale_factor,omitempty"`
+
+	// Transparent enables transparent background (PNG only).
+	Transparent bool `json:"transparent,omitempty"`
+
+	// Quality is the JPEG/WebP quality (1-100, default: 90).
+	Quality int `json:"quality,omitempty"`
+}
+
+// RenderResult contains the result of a render operation.
+type RenderResult struct {
+	// ImageURL is the URL of the generated image.
+	ImageURL string `json:"image_url,omitempty"`
+
+	// RenderID is the unique render identifier.
+	RenderID string `json:"render_id"`
+
+	// Width is the width of the generated image.
+	Width int `json:"width"`
+
+	// Height is the height of the generated image.
+	Height int `json:"height"`
+
+	// Size is the file size in bytes.
+	Size int `json:"size"`
+
+	// Format is the output format.
+	Format ImageFormat `json:"format"`
+
+	// RenderTime is the time taken to render in milliseconds.
+	RenderTime int `json:"render_time"`
+}
+
+// BatchItem represents a single item in a batch render request.
+type BatchItem struct {
+	// Variables are the template variables for this item.
+	Variables map[string]interface{} `json:"variables"`
+
+	// Filename is an optional filename for this render.
+	Filename string `json:"filename,omitempty"`
+}
+
+// BatchRenderOptions contains the parameters for batch rendering.
+type BatchRenderOptions struct {
+	// TemplateID is the ID of the template to use for all items.
+	TemplateID string `json:"template_id"`
+
+	// Items are the individual items to render.
+	Items []BatchItem `json:"items"`
+
+	// Format is the output format for all items.
+	Format ImageFormat `json:"format,omitempty"`
+
+	// Width is the output width for all items.
+	Width int `json:"width,omitempty"`
+
+	// Height is the output height for all items.
+	Height int `json:"height,omitempty"`
+}
+
+// BatchRenderResult contains the result of a batch render operation.
+type BatchRenderResult struct {
+	// Results are the individual render results.
+	Results []RenderResult `json:"results"`
+
+	// TotalTime is the total time taken for the batch.
+	TotalTime int `json:"total_time"`
+
+	// SuccessCount is the number of successful renders.
+	SuccessCount int `json:"success_count"`
+
+	// FailedCount is the number of failed renders.
+	FailedCount int `json:"failed_count"`
+}
+
+// TemplateVariable represents a variable defined in a template.
+type TemplateVariable struct {
+	// Name is the variable name.
+	Name string `json:"name"`
+
+	// Type is the variable type (string, number, boolean, image, color).
+	Type string `json:"type"`
+
+	// DefaultValue is the default value.
+	DefaultValue interface{} `json:"default_value,omitempty"`
+
+	// Required indicates if the variable is required.
+	Required bool `json:"required"`
+
+	// Description is the variable description.
+	Description string `json:"description,omitempty"`
+}
+
+// Template represents a Pictify template.
+type Template struct {
+	// ID is the unique template identifier.
+	ID string `json:"id"`
+
+	// Name is the template name.
+	Name string `json:"name"`
+
+	// Description is the template description.
+	Description string `json:"description,omitempty"`
+
+	// Width is the default width.
+	Width int `json:"width"`
+
+	// Height is the default height.
+	Height int `json:"height"`
+
+	// Variables are the template variables.
+	Variables []TemplateVariable `json:"variables,omitempty"`
+
+	// PreviewURL is the preview image URL.
+	PreviewURL string `json:"preview_url,omitempty"`
+
+	// CreatedAt is the creation timestamp.
+	CreatedAt time.Time `json:"created_at"`
+
+	// UpdatedAt is the last update timestamp.
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// ListTemplatesResponse contains the response from listing templates.
+type ListTemplatesResponse struct {
+	Templates []Template `json:"templates"`
+}
+
+// Render generates an image from a template.
+func (c *Client) Render(ctx context.Context, opts *RenderOptions) (*RenderResult, error) {
+	body, err := json.Marshal(opts)
+	if err != nil {
+		return nil, fmt.Errorf("marshal request: %w", err)
+	}
+
+	resp, err := c.doRequest(ctx, "POST", "/render", body)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var result RenderResult
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("decode response: %w", err)
+	}
+
+	return &result, nil
+}
+
+// RenderStream renders and returns a reader for streaming the image bytes.
+func (c *Client) RenderStream(ctx context.Context, opts *RenderOptions) (io.ReadCloser, error) {
+	payload := map[string]interface{}{
+		"template_id":         opts.TemplateID,
+		"variables":           opts.Variables,
+		"format":              opts.Format,
+		"stream":              true,
+		"device_scale_factor": opts.DeviceScaleFactor,
+		"transparent":         opts.Transparent,
+		"quality":             opts.Quality,
+	}
+	if opts.Width > 0 {
+		payload["width"] = opts.Width
+	}
+	if opts.Height > 0 {
+		payload["height"] = opts.Height
+	}
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal request: %w", err)
+	}
+
+	resp, err := c.doRequest(ctx, "POST", "/render/stream", body)
+	if err != nil {
+		return nil, err
+	}
+
+	return resp.Body, nil
+}
+
+// RenderBatch renders multiple images in a batch.
+func (c *Client) RenderBatch(ctx context.Context, opts *BatchRenderOptions) (*BatchRenderResult, error) {
+	body, err := json.Marshal(opts)
+	if err != nil {
+		return nil, fmt.Errorf("marshal request: %w", err)
+	}
+
+	resp, err := c.doRequest(ctx, "POST", "/render/batch", body)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var result BatchRenderResult
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("decode response: %w", err)
+	}
+
+	return &result, nil
+}
+
+// GetTemplate retrieves template information.
+func (c *Client) GetTemplate(ctx context.Context, templateID string) (*Template, error) {
+	resp, err := c.doRequest(ctx, "GET", "/templates/"+templateID, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var template Template
+	if err := json.NewDecoder(resp.Body).Decode(&template); err != nil {
+		return nil, fmt.Errorf("decode response: %w", err)
+	}
+
+	return &template, nil
+}
+
+// ListTemplates retrieves all templates.
+func (c *Client) ListTemplates(ctx context.Context, limit, offset int) ([]Template, error) {
+	path := fmt.Sprintf("/templates?limit=%d&offset=%d", limit, offset)
+	resp, err := c.doRequest(ctx, "GET", path, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var result ListTemplatesResponse
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("decode response: %w", err)
+	}
+
+	return result.Templates, nil
+}
+
+func (c *Client) doRequest(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
+	var lastErr error
+
+	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+		var reqBody io.Reader
+		if body != nil {
+			reqBody = bytes.NewReader(body)
+		}
+
+		req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reqBody)
+		if err != nil {
+			return nil, fmt.Errorf("create request: %w", err)
+		}
+
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "pictify-go/1.0.0")
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			lastErr = &NetworkError{Err: err}
+			if attempt < c.maxRetries {
+				time.Sleep(time.Duration(1<<attempt) * time.Second)
+				continue
+			}
+			return nil, lastErr
+		}
+
+		if resp.StatusCode >= 400 {
+			defer resp.Body.Close()
+
+			bodyBytes, _ := io.ReadAll(resp.Body)
+			var errResp struct {
+				Message    string `json:"message"`
+				Error      string `json:"error"`
+				TemplateID string `json:"template_id"`
+				RetryAfter int    `json:"retry_after"`
+				RenderID   string `json:"render_id"`
+			}
+			json.Unmarshal(bodyBytes, &errResp)
+
+			message := errResp.Message
+			if message == "" {
+				message = errResp.Error
+			}
+			if message == "" {
+				message = string(bodyBytes)
+			}
+
+			// Retry on 5xx or rate limit
+			if (resp.StatusCode >= 500 || resp.StatusCode == 429) && attempt < c.maxRetries {
+				delay := time.Duration(1<<attempt) * time.Second
+				if errResp.RetryAfter > 0 {
+					delay = time.Duration(errResp.RetryAfter) * time.Second
+				}
+				time.Sleep(delay)
+				continue
+			}
+
+			lastErr = createError(resp.StatusCode, message, errResp.TemplateID, errResp.RenderID, errResp.RetryAfter)
+			return nil, lastErr
+		}
+
+		return resp, nil
+	}
+
+	return nil, lastErr
+}
