@@ -252,6 +252,105 @@ type ListTemplatesResponse struct {
 	Templates []Template `json:"templates"`
 }
 
+// HTMLRenderOptions contains the parameters for rendering HTML directly.
+type HTMLRenderOptions struct {
+	// HTML is the raw HTML content to render (required).
+	HTML string `json:"html"`
+
+	// CSS is optional CSS to apply.
+	CSS string `json:"css,omitempty"`
+
+	// Format is the output format (default: png).
+	Format ImageFormat `json:"format,omitempty"`
+
+	// Width is the output width in pixels (default: 1200).
+	Width int `json:"width,omitempty"`
+
+	// Height is the output height in pixels (default: 630).
+	Height int `json:"height,omitempty"`
+
+	// DeviceScaleFactor is the scale factor for retina images (default: 1.0).
+	DeviceScaleFactor float64 `json:"device_scale_factor,omitempty"`
+
+	// Transparent enables transparent background (PNG only).
+	Transparent bool `json:"transparent,omitempty"`
+
+	// Quality is the JPEG/WebP quality (1-100, default: 90).
+	Quality int `json:"quality,omitempty"`
+
+	// Download returns image bytes instead of URL.
+	Download bool `json:"download,omitempty"`
+}
+
+// GIFFrame represents a single frame in a GIF animation.
+type GIFFrame struct {
+	// Variables are the template variables for this frame (when using template).
+	Variables map[string]interface{} `json:"variables,omitempty"`
+
+	// HTML is the HTML content for this frame (when using raw HTML).
+	HTML string `json:"html,omitempty"`
+
+	// Delay is the delay for this specific frame in ms (overrides global delay).
+	Delay int `json:"delay,omitempty"`
+}
+
+// GIFRenderOptions contains the parameters for rendering a GIF animation.
+type GIFRenderOptions struct {
+	// TemplateID is the ID of the template to use (if using template).
+	TemplateID string `json:"template_id,omitempty"`
+
+	// HTML is the raw HTML content to render (if not using template).
+	HTML string `json:"html,omitempty"`
+
+	// CSS is optional CSS to apply (when using html).
+	CSS string `json:"css,omitempty"`
+
+	// Frames are the frame configurations (required).
+	Frames []GIFFrame `json:"frames"`
+
+	// Width is the output width in pixels.
+	Width int `json:"width,omitempty"`
+
+	// Height is the output height in pixels.
+	Height int `json:"height,omitempty"`
+
+	// Delay is the delay between frames in milliseconds (default: 100).
+	Delay int `json:"delay,omitempty"`
+
+	// Loop is the number of times to loop (0 = infinite, default: 0).
+	Loop int `json:"loop,omitempty"`
+
+	// Quality is the quality (1-100, default: 80).
+	Quality int `json:"quality,omitempty"`
+}
+
+// GIFRenderResult contains the result of a GIF render operation.
+type GIFRenderResult struct {
+	// GIFURL is the URL of the generated GIF.
+	GIFURL string `json:"gif_url,omitempty"`
+
+	// RenderID is the unique render identifier.
+	RenderID string `json:"render_id"`
+
+	// Width is the width of the generated GIF.
+	Width int `json:"width"`
+
+	// Height is the height of the generated GIF.
+	Height int `json:"height"`
+
+	// Size is the file size in bytes.
+	Size int `json:"size"`
+
+	// FrameCount is the number of frames.
+	FrameCount int `json:"frame_count"`
+
+	// Duration is the total duration in milliseconds.
+	Duration int `json:"duration"`
+
+	// RenderTime is the time taken to render in milliseconds.
+	RenderTime int `json:"render_time"`
+}
+
 // Render generates an image from a template.
 func (c *Client) Render(ctx context.Context, opts *RenderOptions) (*RenderResult, error) {
 	body, err := json.Marshal(opts)
@@ -318,6 +417,66 @@ func (c *Client) RenderBatch(ctx context.Context, opts *BatchRenderOptions) (*Ba
 	defer resp.Body.Close()
 
 	var result BatchRenderResult
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("decode response: %w", err)
+	}
+
+	return &result, nil
+}
+
+// RenderHTML renders an image directly from HTML without using a template.
+func (c *Client) RenderHTML(ctx context.Context, opts *HTMLRenderOptions) (*RenderResult, error) {
+	if opts.Width == 0 {
+		opts.Width = 1200
+	}
+	if opts.Height == 0 {
+		opts.Height = 630
+	}
+
+	body, err := json.Marshal(opts)
+	if err != nil {
+		return nil, fmt.Errorf("marshal request: %w", err)
+	}
+
+	resp, err := c.doRequest(ctx, "POST", "/render/html", body)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var result RenderResult
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("decode response: %w", err)
+	}
+
+	return &result, nil
+}
+
+// RenderGIF renders an animated GIF from a template or raw HTML.
+func (c *Client) RenderGIF(ctx context.Context, opts *GIFRenderOptions) (*GIFRenderResult, error) {
+	if len(opts.Frames) == 0 {
+		return nil, fmt.Errorf("at least one frame is required")
+	}
+	if len(opts.Frames) > 100 {
+		return nil, fmt.Errorf("GIF cannot exceed 100 frames")
+	}
+
+	if opts.Delay == 0 {
+		opts.Delay = 100
+	}
+
+	body, err := json.Marshal(opts)
+	if err != nil {
+		return nil, fmt.Errorf("marshal request: %w", err)
+	}
+
+	resp, err := c.doRequest(ctx, "POST", "/render/gif", body)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var result GIFRenderResult
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
