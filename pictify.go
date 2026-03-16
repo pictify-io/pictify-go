@@ -41,7 +41,7 @@ const (
 )
 
 // DefaultBaseURL is the default Pictify API endpoint.
-const DefaultBaseURL = "https://api.pictify.io/v1"
+const DefaultBaseURL = "https://api.pictify.io"
 
 // DefaultTimeout is the default request timeout.
 const DefaultTimeout = 30 * time.Second
@@ -131,30 +131,92 @@ type RenderOptions struct {
 
 	// Quality is the JPEG/WebP quality (1-100, default: 90).
 	Quality int `json:"quality,omitempty"`
+
+	// Layout is the name of a single layout variant to render.
+	Layout string `json:"layout,omitempty"`
+
+	// Layouts is a list of layout variant names to render.
+	Layouts []string `json:"layouts,omitempty"`
+}
+
+// RenderResultItem represents a single rendered layout variant in the result.
+type RenderResultItem struct {
+	// Layout is the layout variant name.
+	Layout string `json:"layout"`
+
+	// Name is the display name of the layout variant.
+	Name string `json:"name"`
+
+	// URL is the URL of the rendered image.
+	URL string `json:"url"`
+
+	// Width is the width of the rendered image.
+	Width int `json:"width"`
+
+	// Height is the height of the rendered image.
+	Height int `json:"height"`
+
+	// Format is the output format.
+	Format string `json:"format"`
+
+	// ID is the unique render identifier.
+	ID string `json:"id"`
 }
 
 // RenderResult contains the result of a render operation.
 type RenderResult struct {
-	// ImageURL is the URL of the generated image.
+	// ImageURL is the URL of the generated image (single-render response).
 	ImageURL string `json:"image_url,omitempty"`
 
-	// RenderID is the unique render identifier.
-	RenderID string `json:"render_id"`
+	// RenderID is the unique render identifier (single-render response).
+	RenderID string `json:"render_id,omitempty"`
 
-	// Width is the width of the generated image.
-	Width int `json:"width"`
+	// Width is the width of the generated image (single-render response).
+	Width int `json:"width,omitempty"`
 
-	// Height is the height of the generated image.
-	Height int `json:"height"`
+	// Height is the height of the generated image (single-render response).
+	Height int `json:"height,omitempty"`
 
-	// Size is the file size in bytes.
-	Size int `json:"size"`
+	// Size is the file size in bytes (single-render response).
+	Size int `json:"size,omitempty"`
 
-	// Format is the output format.
-	Format ImageFormat `json:"format"`
+	// Format is the output format (single-render response).
+	Format ImageFormat `json:"format,omitempty"`
 
-	// RenderTime is the time taken to render in milliseconds.
-	RenderTime int `json:"render_time"`
+	// RenderTime is the time taken to render in milliseconds (single-render response).
+	RenderTime int `json:"render_time,omitempty"`
+
+	// Results contains the rendered layout variants (layout-render response).
+	Results []RenderResultItem `json:"results,omitempty"`
+
+	// Errors contains any errors from layout rendering.
+	Errors []RenderError `json:"errors,omitempty"`
+
+	// TotalLayouts is the number of layout variants requested.
+	TotalLayouts int `json:"total_layouts,omitempty"`
+
+	// TotalRendered is the number of layouts successfully rendered.
+	TotalRendered int `json:"total_rendered,omitempty"`
+
+	// TotalErrors is the number of layouts that failed to render.
+	TotalErrors int `json:"total_errors,omitempty"`
+
+	// TemplateUID is the template identifier (layout-render response).
+	TemplateUID string `json:"template_uid,omitempty"`
+}
+
+// URL returns the URL of the first rendered result. For single renders,
+// it returns ImageURL. For layout renders, it returns the URL of the first
+// result item. This provides backward compatibility for callers that
+// previously accessed ImageURL directly.
+func (r *RenderResult) URL() string {
+	if r.ImageURL != "" {
+		return r.ImageURL
+	}
+	if len(r.Results) > 0 {
+		return r.Results[0].URL
+	}
+	return ""
 }
 
 // BatchItem represents a single item in a batch render request.
@@ -182,12 +244,45 @@ type BatchRenderOptions struct {
 
 	// Height is the output height for all items.
 	Height int `json:"height,omitempty"`
+
+	// Layout is the layout variant to use for all batch items.
+	Layout string `json:"layout,omitempty"`
+
+	// Layouts is a list of layout variant names to render for all batch items.
+	Layouts []string `json:"layouts,omitempty"`
+}
+
+// BatchItemError represents an error for a specific layout within a batch item.
+type BatchItemError struct {
+	// Layout is the layout variant name that failed.
+	Layout string `json:"layout"`
+
+	// Error is the error message.
+	Error string `json:"error"`
+}
+
+// BatchItemResult represents the result of a single item in a batch render.
+type BatchItemResult struct {
+	// Index is the zero-based index of this item in the batch.
+	Index int `json:"index"`
+
+	// Success indicates whether this batch item rendered successfully.
+	Success bool `json:"success"`
+
+	// Variables lists the variable names used for this item.
+	Variables []string `json:"variables,omitempty"`
+
+	// Results contains rendered images, one per requested layout.
+	Results []RenderResultItem `json:"results,omitempty"`
+
+	// Errors contains errors for layouts that failed to render for this item.
+	Errors []BatchItemError `json:"errors,omitempty"`
 }
 
 // BatchRenderResult contains the result of a batch render operation.
 type BatchRenderResult struct {
-	// Results are the individual render results.
-	Results []RenderResult `json:"results"`
+	// Results are the individual batch item results.
+	Results []BatchItemResult `json:"results"`
 
 	// TotalTime is the total time taken for the batch.
 	TotalTime int `json:"total_time"`
@@ -370,6 +465,13 @@ func (c *Client) Render(ctx context.Context, opts *RenderOptions) (*RenderResult
 	}
 
 	return &result, nil
+}
+
+// RenderLayouts renders multiple layout variants for a template in a single call.
+// It is a convenience wrapper around Render that sets the Layouts field.
+func (c *Client) RenderLayouts(ctx context.Context, opts *RenderOptions, layouts []string) (*RenderResult, error) {
+	opts.Layouts = layouts
+	return c.Render(ctx, opts)
 }
 
 // RenderStream renders and returns a reader for streaming the image bytes.

@@ -74,10 +74,42 @@ defer file.Close()
 io.Copy(file, reader)
 ```
 
+### Layout Variants
+
+Templates can have multiple layout variants (e.g. landscape, square, story) created via AI Resize in the Pictify editor. You can render a specific layout or multiple layouts in a single call.
+
+```go
+// Render a single layout variant
+result, err := client.Render(ctx, &pictify.RenderOptions{
+    TemplateID: "your-template-id",
+    Variables:  map[string]interface{}{"title": "Hello World"},
+    Layout:     "twitter-post",
+})
+if err != nil {
+    log.Fatal(err)
+}
+fmt.Println(result.Results[0].URL) // URL for the twitter-post variant
+
+// Render multiple layout variants at once
+result, err = client.Render(ctx, &pictify.RenderOptions{
+    TemplateID: "your-template-id",
+    Variables:  map[string]interface{}{"title": "Hello World"},
+    Layouts:    []string{"default", "twitter-post", "instagram-story"},
+})
+if err != nil {
+    log.Fatal(err)
+}
+for _, item := range result.Results {
+    fmt.Printf("%s: %s (%dx%d)\n", item.Layout, item.URL, item.Width, item.Height)
+}
+```
+
+The render response always includes a `Results` slice of `RenderResultItem` structs, each containing `Layout`, `URL`, `Width`, `Height`, and `Format`. The convenience method `result.URL()` returns the URL of the first result for backward compatibility.
+
 ### Batch Rendering
 
 ```go
-result, err := client.RenderBatch(ctx, &pictify.BatchRenderOptions{
+batch, err := client.RenderBatch(ctx, &pictify.BatchRenderOptions{
     TemplateID: "your-template-id",
     Items: []pictify.BatchItem{
         {Variables: map[string]interface{}{"title": "Image 1"}},
@@ -90,8 +122,48 @@ if err != nil {
     log.Fatal(err)
 }
 
-for _, r := range result.Results {
-    fmt.Println(r.ImageURL)
+// Each item contains a nested Results slice (one entry per layout)
+for _, item := range batch.Results {
+    fmt.Printf("Item %d: success=%v\n", item.Index, item.Success)
+    for _, r := range item.Results {
+        fmt.Printf("  %s (%dx%d): %s\n", r.Layout, r.Width, r.Height, r.URL)
+    }
+}
+```
+
+#### Batch with layouts
+
+Pass `Layout` for a single variant or `Layouts` for multiple variants across all batch items:
+
+```go
+// Single layout for all batch items
+result, err := client.RenderBatch(ctx, &pictify.BatchRenderOptions{
+    TemplateID: "your-template-id",
+    Items: []pictify.BatchItem{
+        {Variables: map[string]interface{}{"title": "Card 1"}},
+        {Variables: map[string]interface{}{"title": "Card 2"}},
+    },
+    Layout: "twitter-post",
+})
+
+// Multiple layouts for all batch items
+result, err = client.RenderBatch(ctx, &pictify.BatchRenderOptions{
+    TemplateID: "your-template-id",
+    Items: []pictify.BatchItem{
+        {Variables: map[string]interface{}{"title": "Card 1"}},
+        {Variables: map[string]interface{}{"title": "Card 2"}},
+    },
+    Layouts: []string{"default", "twitter-post"},
+})
+
+// Access per-item, per-layout results
+for _, item := range result.Results {
+    for _, r := range item.Results {
+        fmt.Printf("Item %d / %s: %s\n", item.Index, r.Layout, r.URL)
+    }
+    for _, e := range item.Errors {
+        fmt.Printf("Item %d / %s failed: %s\n", item.Index, e.Layout, e.Error)
+    }
 }
 ```
 
@@ -159,7 +231,7 @@ if err != nil {
 ```go
 client := pictify.NewClient(
     "your-api-key",
-    pictify.WithBaseURL("https://api.pictify.io/v1"),
+    pictify.WithBaseURL("https://api.pictify.io"),
     pictify.WithTimeout(30 * time.Second),
     pictify.WithMaxRetries(3),
     pictify.WithHTTPClient(&http.Client{
