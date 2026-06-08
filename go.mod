@@ -1,7 +1,3 @@
-module github.com/pictify/pictify-go
+module github.com/pictify-io/pictify-go
 
 go 1.21
-
-require (
-	golang.org/x/time v0.5.0
-)

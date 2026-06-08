@@ -1,290 +1,215 @@
 package pictify
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
 
-func TestPictifyError(t *testing.T) {
-	err := &PictifyError{
-		Message:    "Test error",
-		StatusCode: 500,
+func TestPictifyError_Error(t *testing.T) {
+	withStatus := &PictifyError{Message: "boom", StatusCode: 500}
+	if got := withStatus.Error(); got != "[500] boom" {
+		t.Errorf("expected '[500] boom', got %q", got)
 	}
 
-	if err.Error() != "[500] Test error" {
-		t.Errorf("expected '[500] Test error', got '%s'", err.Error())
-	}
-	if err.StatusCode != 500 {
-		t.Errorf("expected status 500, got %d", err.StatusCode)
+	noStatus := &PictifyError{Message: "boom"}
+	if got := noStatus.Error(); got != "boom" {
+		t.Errorf("expected 'boom', got %q", got)
 	}
 }
 
-func TestPictifyErrorWithoutStatusCode(t *testing.T) {
-	err := &PictifyError{
-		Message: "Test error",
+func TestRateLimitError_Error(t *testing.T) {
+	withRetry := &RateLimitError{
+		PictifyError: PictifyError{Message: "slow down", StatusCode: 429},
+		RetryAfter:   30,
+	}
+	if !strings.Contains(withRetry.Error(), "retry after 30s") {
+		t.Errorf("expected retry-after detail, got %q", withRetry.Error())
 	}
 
-	if err.Error() != "Test error" {
-		t.Errorf("expected 'Test error', got '%s'", err.Error())
+	noRetry := &RateLimitError{PictifyError: PictifyError{Message: "slow down", StatusCode: 429}}
+	if got := noRetry.Error(); got != "[429] slow down" {
+		t.Errorf("expected base error, got %q", got)
 	}
 }
 
-func TestAuthenticationError(t *testing.T) {
-	err := &AuthenticationError{
-		PictifyError: PictifyError{
-			Message:    "Invalid API key",
-			StatusCode: 401,
-		},
-	}
-
-	if err.StatusCode != 401 {
-		t.Errorf("expected status 401, got %d", err.StatusCode)
-	}
-	if !strings.Contains(err.Error(), "Invalid API key") {
-		t.Errorf("error should contain 'Invalid API key'")
-	}
-}
-
-func TestTemplateNotFoundError(t *testing.T) {
-	err := &TemplateNotFoundError{
-		PictifyError: PictifyError{
-			Message:    "Template not found: tmpl_123",
-			StatusCode: 404,
-		},
-		TemplateID: "tmpl_123",
-	}
-
-	if err.TemplateID != "tmpl_123" {
-		t.Errorf("expected template ID 'tmpl_123', got '%s'", err.TemplateID)
-	}
-	if !strings.Contains(err.Error(), "tmpl_123") {
-		t.Errorf("error message should contain template ID")
-	}
-}
-
-func TestRateLimitError(t *testing.T) {
-	err := &RateLimitError{
-		PictifyError: PictifyError{
-			Message:    "Rate limit exceeded",
-			StatusCode: 429,
-		},
-		RetryAfter: 60,
-	}
-
-	if err.StatusCode != 429 {
-		t.Errorf("expected status 429, got %d", err.StatusCode)
-	}
-	if err.RetryAfter != 60 {
-		t.Errorf("expected retry_after 60, got %d", err.RetryAfter)
-	}
-	if !strings.Contains(err.Error(), "retry after 60s") {
-		t.Errorf("error should contain retry_after info, got '%s'", err.Error())
-	}
-}
-
-func TestRateLimitErrorWithoutRetryAfter(t *testing.T) {
-	err := &RateLimitError{
-		PictifyError: PictifyError{
-			Message:    "Rate limit exceeded",
-			StatusCode: 429,
-		},
-	}
-
-	if !strings.Contains(err.Error(), "Rate limit exceeded") {
-		t.Errorf("error should contain message")
-	}
-}
-
-func TestQuotaExceededError(t *testing.T) {
-	err := &QuotaExceededError{
-		PictifyError: PictifyError{
-			Message:    "Quota exceeded",
-			StatusCode: 402,
-		},
-	}
-
-	if err.StatusCode != 402 {
-		t.Errorf("expected status 402, got %d", err.StatusCode)
-	}
-}
-
-func TestRenderError(t *testing.T) {
-	err := &RenderError{
-		PictifyError: PictifyError{
-			Message:    "Render failed",
-			StatusCode: 500,
-		},
-		RenderID: "render_123",
-	}
-
-	if err.StatusCode != 500 {
-		t.Errorf("expected status 500, got %d", err.StatusCode)
-	}
-	if err.RenderID != "render_123" {
-		t.Errorf("expected render ID 'render_123', got '%s'", err.RenderID)
-	}
-}
-
-func TestNetworkError(t *testing.T) {
-	originalErr := &PictifyError{Message: "Connection refused"}
-	err := &NetworkError{
-		Err: originalErr,
-	}
-
+func TestNetworkError_Unwrap(t *testing.T) {
+	inner := errors.New("connection refused")
+	err := &NetworkError{Err: inner}
 	if !strings.Contains(err.Error(), "network error") {
-		t.Errorf("error should contain 'network error'")
+		t.Errorf("expected 'network error' prefix, got %q", err.Error())
 	}
-	if err.Unwrap() != originalErr {
-		t.Errorf("Unwrap should return original error")
+	if !errors.Is(err, inner) {
+		t.Error("expected Unwrap to expose the inner error")
 	}
 }
 
 func TestTimeoutError(t *testing.T) {
-	err := &TimeoutError{
-		PictifyError: PictifyError{
-			Message: "Request timed out",
-		},
+	inner := errors.New("deadline exceeded")
+	err := &TimeoutError{PictifyError: PictifyError{Message: "timed out"}, Err: inner}
+	if err.Error() != "timed out" {
+		t.Errorf("expected 'timed out', got %q", err.Error())
+	}
+	if !errors.Is(err, inner) {
+		t.Error("expected Unwrap to expose the inner error")
 	}
 
-	if !strings.Contains(err.Error(), "timed out") {
-		t.Errorf("error should mention timeout")
+	bare := &TimeoutError{}
+	if bare.Error() != "request timed out" {
+		t.Errorf("expected default timeout message, got %q", bare.Error())
 	}
 }
 
-func TestCreateError(t *testing.T) {
+func TestCreateErrorFromResponse_StatusMapping(t *testing.T) {
 	tests := []struct {
-		name      string
-		status    int
-		message   string
-		checkType func(error) bool
+		name   string
+		status int
+		body   *apiErrorBody
+		check  func(error) bool
 	}{
 		{
-			name:    "401 creates AuthenticationError",
-			status:  401,
-			message: "Invalid key",
-			checkType: func(err error) bool {
-				_, ok := err.(*AuthenticationError)
-				return ok
-			},
+			name:   "401 -> AuthenticationError",
+			status: 401,
+			body:   &apiErrorBody{Message: "Invalid Request"},
+			check:  func(e error) bool { var t *AuthenticationError; return errors.As(e, &t) },
 		},
 		{
-			name:    "402 creates QuotaExceededError",
-			status:  402,
-			message: "Quota exceeded",
-			checkType: func(err error) bool {
-				_, ok := err.(*QuotaExceededError)
-				return ok
-			},
+			name:   "402 -> QuotaExceededError",
+			status: 402,
+			body:   &apiErrorBody{Message: "no quota"},
+			check:  func(e error) bool { var t *QuotaExceededError; return errors.As(e, &t) },
 		},
 		{
-			name:    "404 creates TemplateNotFoundError",
-			status:  404,
-			message: "Not found",
-			checkType: func(err error) bool {
-				_, ok := err.(*TemplateNotFoundError)
-				return ok
-			},
+			name:   "404 -> TemplateNotFoundError",
+			status: 404,
+			body:   &apiErrorBody{Message: "not found"},
+			check:  func(e error) bool { var t *TemplateNotFoundError; return errors.As(e, &t) },
 		},
 		{
-			name:    "429 creates RateLimitError",
-			status:  429,
-			message: "Rate limit",
-			checkType: func(err error) bool {
-				_, ok := err.(*RateLimitError)
-				return ok
-			},
+			name:   "422 -> RenderError",
+			status: 422,
+			body:   &apiErrorBody{Message: "Variable validation failed", Errors: []string{"name required"}},
+			check:  func(e error) bool { var t *RenderError; return errors.As(e, &t) },
 		},
 		{
-			name:    "500 creates RenderError",
-			status:  500,
-			message: "Server error",
-			checkType: func(err error) bool {
-				_, ok := err.(*RenderError)
-				return ok
-			},
+			name:   "429 default -> RateLimitError",
+			status: 429,
+			body:   &apiErrorBody{Message: "rate limited"},
+			check:  func(e error) bool { var t *RateLimitError; return errors.As(e, &t) },
 		},
 		{
-			name:    "502 creates RenderError",
-			status:  502,
-			message: "Bad gateway",
-			checkType: func(err error) bool {
-				_, ok := err.(*RenderError)
-				return ok
-			},
+			name:   "429 quota_exceeded -> QuotaExceededError",
+			status: 429,
+			body:   &apiErrorBody{Message: "quota", Code: "quota_exceeded"},
+			check:  func(e error) bool { var t *QuotaExceededError; return errors.As(e, &t) },
 		},
 		{
-			name:    "unknown status creates PictifyError",
-			status:  418,
-			message: "I'm a teapot",
-			checkType: func(err error) bool {
-				_, ok := err.(*PictifyError)
-				return ok
-			},
+			name:   "400 -> RenderError",
+			status: 400,
+			body:   &apiErrorBody{Message: "bad request"},
+			check:  func(e error) bool { var t *RenderError; return errors.As(e, &t) },
+		},
+		{
+			name:   "500 -> ServerError",
+			status: 500,
+			body:   &apiErrorBody{Message: "server error"},
+			check:  func(e error) bool { var t *ServerError; return errors.As(e, &t) },
+		},
+		{
+			name:   "503 -> ServerError",
+			status: 503,
+			body:   &apiErrorBody{Message: "unavailable"},
+			check:  func(e error) bool { var t *ServerError; return errors.As(e, &t) },
+		},
+		{
+			// Per the Node reference, every 4xx that is not specifically mapped
+			// (incl. 418) becomes a RenderError.
+			name:   "418 -> RenderError (other 4xx)",
+			status: 418,
+			body:   &apiErrorBody{Message: "teapot"},
+			check:  func(e error) bool { var t *RenderError; return errors.As(e, &t) },
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := createError(tt.status, tt.message, "", "", 0)
-			if !tt.checkType(err) {
-				t.Errorf("createError(%d) returned wrong type: %T", tt.status, err)
+			err := createErrorFromResponse(tt.status, tt.body, "")
+			if !tt.check(err) {
+				t.Fatalf("createErrorFromResponse(%d) returned wrong type: %T (%v)", tt.status, err, err)
+			}
+			// Every typed error unwraps to the base PictifyError, so callers can
+			// match either the concrete type or *PictifyError with errors.As.
+			var base *PictifyError
+			if !errors.As(err, &base) {
+				t.Errorf("expected errors.As(*PictifyError) to match, got %T", err)
+			}
+			if base.StatusCode != tt.status {
+				t.Errorf("expected StatusCode %d, got %d", tt.status, base.StatusCode)
 			}
 		})
 	}
 }
 
-func TestCreateErrorWithDefaultMessage(t *testing.T) {
-	// Test that default messages are applied when message is empty
-	authErr := createError(401, "", "", "", 0)
-	if !strings.Contains(authErr.Error(), "Invalid or missing API key") {
-		t.Errorf("expected default auth message, got '%s'", authErr.Error())
+// TestCreateErrorFromResponse_BasePictifyError exercises the non-4xx/5xx
+// default branch (returns a bare *PictifyError).
+func TestCreateErrorFromResponse_BasePictifyError(t *testing.T) {
+	err := createErrorFromResponse(399, &apiErrorBody{Message: "weird"}, "")
+	base, ok := err.(*PictifyError)
+	if !ok {
+		t.Fatalf("expected *PictifyError, got %T", err)
 	}
-
-	quotaErr := createError(402, "", "", "", 0)
-	if !strings.Contains(quotaErr.Error(), "quota exceeded") {
-		t.Errorf("expected default quota message, got '%s'", quotaErr.Error())
-	}
-
-	rateLimitErr := createError(429, "", "", "", 0)
-	if !strings.Contains(rateLimitErr.Error(), "Rate limit exceeded") {
-		t.Errorf("expected default rate limit message, got '%s'", rateLimitErr.Error())
-	}
-
-	renderErr := createError(500, "", "", "", 0)
-	if !strings.Contains(renderErr.Error(), "Render failed") {
-		t.Errorf("expected default render message, got '%s'", renderErr.Error())
+	if base.StatusCode != 399 || base.Message != "weird" {
+		t.Errorf("unexpected base error: %+v", base)
 	}
 }
 
-func TestCreateErrorWithRetryAfter(t *testing.T) {
-	err := createError(429, "Rate limited", "", "", 60)
-	rateLimitErr, ok := err.(*RateLimitError)
-	if !ok {
-		t.Fatal("expected RateLimitError")
+func TestCreateErrorFromResponse_MessagePrecedence(t *testing.T) {
+	// body.error wins over body.message.
+	err := createErrorFromResponse(400, &apiErrorBody{Error: "from-error", Message: "from-message"}, "statustext")
+	if !strings.Contains(err.Error(), "from-error") {
+		t.Errorf("expected body.error to win, got %q", err.Error())
 	}
-	if rateLimitErr.RetryAfter != 60 {
-		t.Errorf("expected retry_after 60, got %d", rateLimitErr.RetryAfter)
+
+	// body.message used when error is empty.
+	err = createErrorFromResponse(400, &apiErrorBody{Message: "from-message"}, "statustext")
+	if !strings.Contains(err.Error(), "from-message") {
+		t.Errorf("expected body.message, got %q", err.Error())
+	}
+
+	// statusText used when both are empty.
+	err = createErrorFromResponse(400, &apiErrorBody{}, "Bad Request")
+	if !strings.Contains(err.Error(), "Bad Request") {
+		t.Errorf("expected statusText fallback, got %q", err.Error())
+	}
+
+	// nil body is tolerated.
+	err = createErrorFromResponse(500, nil, "Internal Server Error")
+	if !strings.Contains(err.Error(), "Internal Server Error") {
+		t.Errorf("expected statusText fallback for nil body, got %q", err.Error())
 	}
 }
 
-func TestCreateErrorWithTemplateID(t *testing.T) {
-	err := createError(404, "Not found", "tmpl_123", "", 0)
-	templateErr, ok := err.(*TemplateNotFoundError)
-	if !ok {
-		t.Fatal("expected TemplateNotFoundError")
+func TestRenderError_CarriesValidationErrors(t *testing.T) {
+	err := createErrorFromResponse(422, &apiErrorBody{
+		Message: "Variable validation failed",
+		Errors:  []interface{}{"name is required"},
+	}, "")
+	var renderErr *RenderError
+	if !errors.As(err, &renderErr) {
+		t.Fatalf("expected *RenderError, got %T", err)
 	}
-	if templateErr.TemplateID != "tmpl_123" {
-		t.Errorf("expected template ID 'tmpl_123', got '%s'", templateErr.TemplateID)
+	if renderErr.Errors == nil {
+		t.Error("expected field-level Errors to be carried through")
 	}
 }
 
-func TestCreateErrorWithRenderID(t *testing.T) {
-	err := createError(500, "Render failed", "", "render_123", 0)
-	renderErr, ok := err.(*RenderError)
-	if !ok {
-		t.Fatal("expected RenderError")
+func TestRateLimitError_RetryAfterParsed(t *testing.T) {
+	err := createErrorFromResponse(429, &apiErrorBody{Message: "rate", RetryAfter: 12}, "")
+	var rl *RateLimitError
+	if !errors.As(err, &rl) {
+		t.Fatalf("expected *RateLimitError, got %T", err)
 	}
-	if renderErr.RenderID != "render_123" {
-		t.Errorf("expected render ID 'render_123', got '%s'", renderErr.RenderID)
+	if rl.RetryAfter != 12 {
+		t.Errorf("expected RetryAfter 12, got %d", rl.RetryAfter)
 	}
 }

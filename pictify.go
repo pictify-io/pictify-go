@@ -1,34 +1,48 @@
 // Package pictify provides a Go client for the Pictify API.
 //
-// Pictify enables you to generate images from HTML templates programmatically.
+// Pictify generates images, PDFs, and GIFs from raw HTML, live URLs, and
+// reusable templates.
 //
 // Example:
 //
 //	client := pictify.NewClient("your-api-key")
 //
-//	result, err := client.Render(ctx, &pictify.RenderOptions{
-//	    TemplateID: "your-template-id",
-//	    Variables: map[string]interface{}{
-//	        "title": "Hello World",
-//	    },
+//	img, err := client.RenderHTML(context.Background(), &pictify.RenderHTMLOptions{
+//	    HTML:   `<div style="font-size:48px">Hello World</div>`,
+//	    Width:  1200,
+//	    Height: 630,
 //	})
 //	if err != nil {
 //	    log.Fatal(err)
 //	}
-//	fmt.Println(result.ImageURL)
+//	fmt.Println(img.URL)
+//
+//	// Render a template.
+//	res, err := client.Render(context.Background(), &pictify.RenderOptions{
+//	    TemplateID: "your-template-uid",
+//	    Variables:  map[string]interface{}{"name": "Ada", "company": "Pictify"},
+//	})
+//	if err != nil {
+//	    log.Fatal(err)
+//	}
+//	fmt.Println(res.URL()) // results[0].url
 package pictify
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
 	"time"
 )
 
-// ImageFormat represents the output format for rendered images.
+// ImageFormat is an output format for image/template renders.
 type ImageFormat string
 
 const (
@@ -36,15 +50,29 @@ const (
 	FormatJPG  ImageFormat = "jpg"
 	FormatJPEG ImageFormat = "jpeg"
 	FormatWebP ImageFormat = "webp"
-	FormatGIF  ImageFormat = "gif"
 	FormatPDF  ImageFormat = "pdf"
+)
+
+// GIFQuality is a GIF quality preset accepted by the /gif endpoint.
+type GIFQuality string
+
+const (
+	GIFQualityLow    GIFQuality = "low"
+	GIFQualityMedium GIFQuality = "medium"
+	GIFQualityHigh   GIFQuality = "high"
 )
 
 // DefaultBaseURL is the default Pictify API endpoint.
 const DefaultBaseURL = "https://api.pictify.io"
 
-// DefaultTimeout is the default request timeout.
+// DefaultTimeout is the default per-request timeout.
 const DefaultTimeout = 30 * time.Second
+
+// DefaultMaxRetries is the default number of retries for 5xx/network failures.
+const DefaultMaxRetries = 3
+
+// sdkVersion is reported in the User-Agent header.
+const sdkVersion = "1.0.0"
 
 // Client is the Pictify API client.
 type Client struct {
@@ -54,13 +82,13 @@ type Client struct {
 	maxRetries int
 }
 
-// ClientOption is a function that configures a Client.
+// ClientOption configures a Client.
 type ClientOption func(*Client)
 
-// WithBaseURL sets a custom base URL for the API.
-func WithBaseURL(url string) ClientOption {
+// WithBaseURL sets a custom base URL for the API. A trailing slash is trimmed.
+func WithBaseURL(baseURL string) ClientOption {
 	return func(c *Client) {
-		c.baseURL = url
+		c.baseURL = strings.TrimRight(baseURL, "/")
 	}
 }
 
@@ -71,21 +99,22 @@ func WithHTTPClient(client *http.Client) ClientOption {
 	}
 }
 
-// WithTimeout sets the request timeout.
+// WithTimeout sets the per-request timeout on the client's HTTP client.
 func WithTimeout(timeout time.Duration) ClientOption {
 	return func(c *Client) {
 		c.httpClient.Timeout = timeout
 	}
 }
 
-// WithMaxRetries sets the maximum number of retries.
+// WithMaxRetries sets the maximum number of retries for 5xx/network failures.
 func WithMaxRetries(retries int) ClientOption {
 	return func(c *Client) {
 		c.maxRetries = retries
 	}
 }
 
-// NewClient creates a new Pictify client.
+// NewClient creates a new Pictify client. The API key is required; options may
+// override the base URL, HTTP client, timeout, and retry count.
 func NewClient(apiKey string, opts ...ClientOption) *Client {
 	c := &Client{
 		apiKey:  apiKey,
@@ -93,7 +122,7 @@ func NewClient(apiKey string, opts ...ClientOption) *Client {
 		httpClient: &http.Client{
 			Timeout: DefaultTimeout,
 		},
-		maxRetries: 3,
+		maxRetries: DefaultMaxRetries,
 	}
 
 	for _, opt := range opts {
@@ -103,522 +132,751 @@ func NewClient(apiKey string, opts ...ClientOption) *Client {
 	return c
 }
 
-// RenderOptions contains the parameters for rendering an image.
-type RenderOptions struct {
-	// TemplateID is the ID of the template to render (required).
-	TemplateID string `json:"template_id"`
+// -----------------------------------------------------------------------------
+// Image rendering (POST /image)
+// -----------------------------------------------------------------------------
 
-	// Variables are the template variables to inject.
-	Variables map[string]interface{} `json:"variables,omitempty"`
+// RenderHTMLOptions are the parameters for rendering an image from raw HTML
+// (POST /image).
+type RenderHTMLOptions struct {
+	// HTML is the raw HTML content to render (required).
+	HTML string
 
-	// Format is the output format (default: png).
-	Format ImageFormat `json:"format,omitempty"`
+	// CSS is optional CSS. It is injected into the HTML inside a <style> tag
+	// before rendering, since the /image endpoint accepts a single html field.
+	CSS string
 
-	// Width is the output width in pixels.
-	Width int `json:"width,omitempty"`
+	// Width is the output width in pixels (default: 1280).
+	Width int
 
-	// Height is the output height in pixels.
-	Height int `json:"height,omitempty"`
+	// Height is the output height in pixels (default: 720).
+	Height int
 
-	// Download returns image bytes instead of URL.
-	Download bool `json:"download,omitempty"`
+	// Selector crops the screenshot to a specific element via a CSS selector.
+	Selector string
 
-	// DeviceScaleFactor is the scale factor for retina images (default: 1.0).
-	DeviceScaleFactor float64 `json:"device_scale_factor,omitempty"`
-
-	// Transparent enables transparent background (PNG only).
-	Transparent bool `json:"transparent,omitempty"`
-
-	// Quality is the JPEG/WebP quality (1-100, default: 90).
-	Quality int `json:"quality,omitempty"`
-
-	// Layout is the name of a single layout variant to render.
-	Layout string `json:"layout,omitempty"`
-
-	// Layouts is a list of layout variant names to render.
-	Layouts []string `json:"layouts,omitempty"`
+	// Format is the output format, mapped to fileExtension (default: png).
+	Format ImageFormat
 }
 
-// RenderResultItem represents a single rendered layout variant in the result.
-type RenderResultItem struct {
-	// Layout is the layout variant name.
-	Layout string `json:"layout"`
+// RenderURLOptions are the parameters for screenshotting a live URL
+// (POST /image with url).
+type RenderURLOptions struct {
+	// URL is the page to screenshot (required).
+	URL string
 
-	// Name is the display name of the layout variant.
-	Name string `json:"name"`
+	// Width is the output width in pixels (default: 1280).
+	Width int
 
-	// URL is the URL of the rendered image.
+	// Height is the output height in pixels (default: 720).
+	Height int
+
+	// Selector crops the screenshot to a specific element via a CSS selector.
+	Selector string
+
+	// Format is the output format, mapped to fileExtension (default: png).
+	Format ImageFormat
+}
+
+// ImageResult is the result of an /image render (RenderHTML / RenderURL).
+type ImageResult struct {
+	// URL is the CDN URL of the rendered image.
 	URL string `json:"url"`
+	// ID is the unique image ID.
+	ID string `json:"id"`
+	// CreatedAt is the ISO timestamp of when the image was created.
+	CreatedAt string `json:"createdAt"`
+}
 
-	// Width is the width of the rendered image.
+// RenderHTML renders an image (or PDF) directly from HTML.
+//
+// POST /image — returns {url, id, createdAt}.
+func (c *Client) RenderHTML(ctx context.Context, opts *RenderHTMLOptions) (*ImageResult, error) {
+	html := opts.HTML
+	if opts.CSS != "" {
+		html = "<style>" + opts.CSS + "</style>" + opts.HTML
+	}
+
+	fileExtension := string(opts.Format)
+	if fileExtension == "" {
+		fileExtension = string(FormatPNG)
+	}
+
+	body := map[string]interface{}{
+		"html":          html,
+		"selector":      opts.Selector,
+		"fileExtension": fileExtension,
+	}
+	if opts.Width > 0 {
+		body["width"] = opts.Width
+	}
+	if opts.Height > 0 {
+		body["height"] = opts.Height
+	}
+
+	var result ImageResult
+	if err := c.do(ctx, http.MethodPost, "/image", body, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// RenderURL screenshots a live URL.
+//
+// POST /image with url — returns {url, id, createdAt}.
+func (c *Client) RenderURL(ctx context.Context, opts *RenderURLOptions) (*ImageResult, error) {
+	fileExtension := string(opts.Format)
+	if fileExtension == "" {
+		fileExtension = string(FormatPNG)
+	}
+
+	body := map[string]interface{}{
+		"url":           opts.URL,
+		"selector":      opts.Selector,
+		"fileExtension": fileExtension,
+	}
+	if opts.Width > 0 {
+		body["width"] = opts.Width
+	}
+	if opts.Height > 0 {
+		body["height"] = opts.Height
+	}
+
+	var result ImageResult
+	if err := c.do(ctx, http.MethodPost, "/image", body, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// -----------------------------------------------------------------------------
+// Template rendering (POST /templates/:uid/render)
+// -----------------------------------------------------------------------------
+
+// RenderOptions are the parameters for rendering a template
+// (POST /templates/:uid/render).
+type RenderOptions struct {
+	// TemplateID is the UID of the template to render (required).
+	TemplateID string
+
+	// Variables are the values to inject into the template.
+	Variables map[string]interface{}
+
+	// Format is the output format (default: png; pdf is supported).
+	Format ImageFormat
+
+	// Quality is the render quality for raster/JPEG output (0.1-1.0, default 0.9).
+	Quality float64
+
+	// Width is the output width in pixels (10-4096).
+	Width int
+
+	// Height is the output height in pixels (10-4096).
+	Height int
+
+	// Layout renders a single named layout variant.
+	Layout string
+
+	// Layouts renders multiple named layout variants (max 20). Use "default"
+	// for the base layout.
+	Layouts []string
+}
+
+// RenderResultItem is a single rendered item in a template render response.
+type RenderResultItem struct {
+	// Layout is the layout variant name (e.g. "default", "square", "story").
+	Layout string `json:"layout"`
+	// URL is the CDN URL of the rendered image.
+	URL string `json:"url"`
+	// Width is the width of the rendered image in pixels.
 	Width int `json:"width"`
-
-	// Height is the height of the rendered image.
+	// Height is the height of the rendered image in pixels.
 	Height int `json:"height"`
-
 	// Format is the output format.
 	Format string `json:"format"`
-
-	// ID is the unique render identifier.
+	// Name is a human-readable name for this variant.
+	Name string `json:"name"`
+	// ID is the unique render ID for this item.
 	ID string `json:"id"`
+	// CreatedAt is the ISO timestamp of when this item was created.
+	CreatedAt string `json:"createdAt"`
 }
 
-// RenderResult contains the result of a render operation.
+// RenderErrorEntry describes a layout that failed to render.
+type RenderErrorEntry struct {
+	// Layout is the layout variant name that failed.
+	Layout string `json:"layout"`
+	// Error is the error message.
+	Error string `json:"error"`
+}
+
+// RenderResult is the result of a template render (Render / RenderLayouts).
+//
+// The API returns a results[] envelope. Use the URL method for the URL of the
+// first rendered item.
 type RenderResult struct {
-	// ImageURL is the URL of the generated image (single-render response).
-	ImageURL string `json:"image_url,omitempty"`
-
-	// RenderID is the unique render identifier (single-render response).
-	RenderID string `json:"render_id,omitempty"`
-
-	// Width is the width of the generated image (single-render response).
-	Width int `json:"width,omitempty"`
-
-	// Height is the height of the generated image (single-render response).
-	Height int `json:"height,omitempty"`
-
-	// Size is the file size in bytes (single-render response).
-	Size int `json:"size,omitempty"`
-
-	// Format is the output format (single-render response).
-	Format ImageFormat `json:"format,omitempty"`
-
-	// RenderTime is the time taken to render in milliseconds (single-render response).
-	RenderTime int `json:"render_time,omitempty"`
-
-	// Results contains the rendered layout variants (layout-render response).
-	Results []RenderResultItem `json:"results,omitempty"`
-
-	// Errors contains any errors from layout rendering.
-	Errors []RenderError `json:"errors,omitempty"`
-
-	// TotalLayouts is the number of layout variants requested.
-	TotalLayouts int `json:"total_layouts,omitempty"`
-
-	// TotalRendered is the number of layouts successfully rendered.
-	TotalRendered int `json:"total_rendered,omitempty"`
-
-	// TotalErrors is the number of layouts that failed to render.
-	TotalErrors int `json:"total_errors,omitempty"`
-
-	// TemplateUID is the template identifier (layout-render response).
-	TemplateUID string `json:"template_uid,omitempty"`
+	// Results holds the successfully rendered items.
+	Results []RenderResultItem `json:"results"`
+	// Errors holds the failures for layouts that did not render.
+	Errors []RenderErrorEntry `json:"errors"`
+	// TotalLayouts is the number of layouts requested.
+	TotalLayouts int `json:"totalLayouts"`
+	// TotalRendered is the number of layouts rendered successfully.
+	TotalRendered int `json:"totalRendered"`
+	// TotalErrors is the number of layout render errors.
+	TotalErrors int `json:"totalErrors"`
+	// TemplateUID is the template UID used for this render.
+	TemplateUID string `json:"templateUid"`
 }
 
-// URL returns the URL of the first rendered result. For single renders,
-// it returns ImageURL. For layout renders, it returns the URL of the first
-// result item. This provides backward compatibility for callers that
-// previously accessed ImageURL directly.
+// URL returns the CDN URL of the first rendered item, or "" if nothing
+// rendered. It is the Go equivalent of the Node SDK's results[0]?.url getter.
 func (r *RenderResult) URL() string {
-	if r.ImageURL != "" {
-		return r.ImageURL
-	}
 	if len(r.Results) > 0 {
 		return r.Results[0].URL
 	}
 	return ""
 }
 
-// BatchItem represents a single item in a batch render request.
-type BatchItem struct {
-	// Variables are the template variables for this item.
-	Variables map[string]interface{} `json:"variables"`
-
-	// Filename is an optional filename for this render.
-	Filename string `json:"filename,omitempty"`
-}
-
-// BatchRenderOptions contains the parameters for batch rendering.
-type BatchRenderOptions struct {
-	// TemplateID is the ID of the template to use for all items.
-	TemplateID string `json:"template_id"`
-
-	// Items are the individual items to render.
-	Items []BatchItem `json:"items"`
-
-	// Format is the output format for all items.
-	Format ImageFormat `json:"format,omitempty"`
-
-	// Width is the output width for all items.
-	Width int `json:"width,omitempty"`
-
-	// Height is the output height for all items.
-	Height int `json:"height,omitempty"`
-
-	// Layout is the layout variant to use for all batch items.
-	Layout string `json:"layout,omitempty"`
-
-	// Layouts is a list of layout variant names to render for all batch items.
-	Layouts []string `json:"layouts,omitempty"`
-}
-
-// BatchItemError represents an error for a specific layout within a batch item.
-type BatchItemError struct {
-	// Layout is the layout variant name that failed.
-	Layout string `json:"layout"`
-
-	// Error is the error message.
-	Error string `json:"error"`
-}
-
-// BatchItemResult represents the result of a single item in a batch render.
-type BatchItemResult struct {
-	// Index is the zero-based index of this item in the batch.
-	Index int `json:"index"`
-
-	// Success indicates whether this batch item rendered successfully.
-	Success bool `json:"success"`
-
-	// Variables lists the variable names used for this item.
-	Variables []string `json:"variables,omitempty"`
-
-	// Results contains rendered images, one per requested layout.
-	Results []RenderResultItem `json:"results,omitempty"`
-
-	// Errors contains errors for layouts that failed to render for this item.
-	Errors []BatchItemError `json:"errors,omitempty"`
-}
-
-// BatchRenderResult contains the result of a batch render operation.
-type BatchRenderResult struct {
-	// Results are the individual batch item results.
-	Results []BatchItemResult `json:"results"`
-
-	// TotalTime is the total time taken for the batch.
-	TotalTime int `json:"total_time"`
-
-	// SuccessCount is the number of successful renders.
-	SuccessCount int `json:"success_count"`
-
-	// FailedCount is the number of failed renders.
-	FailedCount int `json:"failed_count"`
-}
-
-// TemplateVariable represents a variable defined in a template.
-type TemplateVariable struct {
-	// Name is the variable name.
-	Name string `json:"name"`
-
-	// Type is the variable type (string, number, boolean, image, color).
-	Type string `json:"type"`
-
-	// DefaultValue is the default value.
-	DefaultValue interface{} `json:"default_value,omitempty"`
-
-	// Required indicates if the variable is required.
-	Required bool `json:"required"`
-
-	// Description is the variable description.
-	Description string `json:"description,omitempty"`
-}
-
-// Template represents a Pictify template.
-type Template struct {
-	// ID is the unique template identifier.
-	ID string `json:"id"`
-
-	// Name is the template name.
-	Name string `json:"name"`
-
-	// Description is the template description.
-	Description string `json:"description,omitempty"`
-
-	// Width is the default width.
-	Width int `json:"width"`
-
-	// Height is the default height.
-	Height int `json:"height"`
-
-	// Variables are the template variables.
-	Variables []TemplateVariable `json:"variables,omitempty"`
-
-	// PreviewURL is the preview image URL.
-	PreviewURL string `json:"preview_url,omitempty"`
-
-	// CreatedAt is the creation timestamp.
-	CreatedAt time.Time `json:"created_at"`
-
-	// UpdatedAt is the last update timestamp.
-	UpdatedAt time.Time `json:"updated_at"`
-}
-
-// ListTemplatesResponse contains the response from listing templates.
-type ListTemplatesResponse struct {
-	Templates []Template `json:"templates"`
-}
-
-// HTMLRenderOptions contains the parameters for rendering HTML directly.
-type HTMLRenderOptions struct {
-	// HTML is the raw HTML content to render (required).
-	HTML string `json:"html"`
-
-	// CSS is optional CSS to apply.
-	CSS string `json:"css,omitempty"`
-
-	// Format is the output format (default: png).
-	Format ImageFormat `json:"format,omitempty"`
-
-	// Width is the output width in pixels (default: 1200).
-	Width int `json:"width,omitempty"`
-
-	// Height is the output height in pixels (default: 630).
-	Height int `json:"height,omitempty"`
-
-	// DeviceScaleFactor is the scale factor for retina images (default: 1.0).
-	DeviceScaleFactor float64 `json:"device_scale_factor,omitempty"`
-
-	// Transparent enables transparent background (PNG only).
-	Transparent bool `json:"transparent,omitempty"`
-
-	// Quality is the JPEG/WebP quality (1-100, default: 90).
-	Quality int `json:"quality,omitempty"`
-
-	// Download returns image bytes instead of URL.
-	Download bool `json:"download,omitempty"`
-}
-
-// GIFFrame represents a single frame in a GIF animation.
-type GIFFrame struct {
-	// Variables are the template variables for this frame (when using template).
-	Variables map[string]interface{} `json:"variables,omitempty"`
-
-	// HTML is the HTML content for this frame (when using raw HTML).
-	HTML string `json:"html,omitempty"`
-
-	// Delay is the delay for this specific frame in ms (overrides global delay).
-	Delay int `json:"delay,omitempty"`
-}
-
-// GIFRenderOptions contains the parameters for rendering a GIF animation.
-type GIFRenderOptions struct {
-	// TemplateID is the ID of the template to use (if using template).
-	TemplateID string `json:"template_id,omitempty"`
-
-	// HTML is the raw HTML content to render (if not using template).
-	HTML string `json:"html,omitempty"`
-
-	// CSS is optional CSS to apply (when using html).
-	CSS string `json:"css,omitempty"`
-
-	// Frames are the frame configurations (required).
-	Frames []GIFFrame `json:"frames"`
-
-	// Width is the output width in pixels.
-	Width int `json:"width,omitempty"`
-
-	// Height is the output height in pixels.
-	Height int `json:"height,omitempty"`
-
-	// Delay is the delay between frames in milliseconds (default: 100).
-	Delay int `json:"delay,omitempty"`
-
-	// Loop is the number of times to loop (0 = infinite, default: 0).
-	Loop int `json:"loop,omitempty"`
-
-	// Quality is the quality (1-100, default: 80).
-	Quality int `json:"quality,omitempty"`
-}
-
-// GIFRenderResult contains the result of a GIF render operation.
-type GIFRenderResult struct {
-	// GIFURL is the URL of the generated GIF.
-	GIFURL string `json:"gif_url,omitempty"`
-
-	// RenderID is the unique render identifier.
-	RenderID string `json:"render_id"`
-
-	// Width is the width of the generated GIF.
-	Width int `json:"width"`
-
-	// Height is the height of the generated GIF.
-	Height int `json:"height"`
-
-	// Size is the file size in bytes.
-	Size int `json:"size"`
-
-	// FrameCount is the number of frames.
-	FrameCount int `json:"frame_count"`
-
-	// Duration is the total duration in milliseconds.
-	Duration int `json:"duration"`
-
-	// RenderTime is the time taken to render in milliseconds.
-	RenderTime int `json:"render_time"`
-}
-
-// Render generates an image from a template.
+// Render renders a single image (or PDF) from a template.
+//
+// POST /templates/:uid/render — returns the results[] envelope; use
+// (*RenderResult).URL for the first result's URL.
 func (c *Client) Render(ctx context.Context, opts *RenderOptions) (*RenderResult, error) {
-	body, err := json.Marshal(opts)
-	if err != nil {
-		return nil, fmt.Errorf("marshal request: %w", err)
+	format := string(opts.Format)
+	if format == "" {
+		format = string(FormatPNG)
 	}
 
-	resp, err := c.doRequest(ctx, "POST", "/render", body)
-	if err != nil {
-		return nil, err
+	variables := opts.Variables
+	if variables == nil {
+		variables = map[string]interface{}{}
 	}
-	defer resp.Body.Close()
+
+	body := map[string]interface{}{
+		"variables": variables,
+		"format":    format,
+	}
+	if opts.Quality > 0 {
+		body["quality"] = opts.Quality
+	}
+	if opts.Width > 0 {
+		body["width"] = opts.Width
+	}
+	if opts.Height > 0 {
+		body["height"] = opts.Height
+	}
+	if opts.Layout != "" {
+		body["layout"] = opts.Layout
+	}
+	if len(opts.Layouts) > 0 {
+		body["layouts"] = opts.Layouts
+	}
+
+	path := "/templates/" + url.PathEscape(opts.TemplateID) + "/render"
 
 	var result RenderResult
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, fmt.Errorf("decode response: %w", err)
+	if err := c.do(ctx, http.MethodPost, path, body, &result); err != nil {
+		return nil, err
 	}
-
 	return &result, nil
 }
 
-// RenderLayouts renders multiple layout variants for a template in a single call.
-// It is a convenience wrapper around Render that sets the Layouts field.
+// RenderLayouts renders multiple layout variants of a template in a single
+// call. It is a convenience wrapper around Render that sets opts.Layouts.
+//
+// POST /templates/:uid/render with layouts — one results[] item per successful
+// layout; missing/invalid layouts appear in Errors.
 func (c *Client) RenderLayouts(ctx context.Context, opts *RenderOptions, layouts []string) (*RenderResult, error) {
 	opts.Layouts = layouts
 	return c.Render(ctx, opts)
 }
 
-// RenderStream renders and returns a reader for streaming the image bytes.
-func (c *Client) RenderStream(ctx context.Context, opts *RenderOptions) (io.ReadCloser, error) {
-	payload := map[string]interface{}{
-		"template_id":         opts.TemplateID,
-		"variables":           opts.Variables,
-		"format":              opts.Format,
-		"stream":              true,
-		"device_scale_factor": opts.DeviceScaleFactor,
-		"transparent":         opts.Transparent,
-		"quality":             opts.Quality,
+// -----------------------------------------------------------------------------
+// GIF rendering (POST /gif)
+// -----------------------------------------------------------------------------
+
+// GIFOptions are the parameters for rendering an animated GIF (POST /gif).
+//
+// Provide exactly one source: HTML, URL, or TemplateID (with optional
+// Variables).
+type GIFOptions struct {
+	// HTML is raw HTML to render into a GIF (must contain CSS animation).
+	HTML string
+
+	// URL is a live URL to capture motion from.
+	URL string
+
+	// TemplateID is a template UID to render into a GIF.
+	TemplateID string
+
+	// Variables are injected when using TemplateID.
+	Variables map[string]interface{}
+
+	// Width is the output width in pixels (default: 800).
+	Width int
+
+	// Height is the output height in pixels (default: 600).
+	Height int
+
+	// Quality is the quality preset (default: medium).
+	Quality GIFQuality
+}
+
+// GIFResult is the result of a GIF render (RenderGIF). It is flattened from the
+// API's {gif: {...}} envelope.
+type GIFResult struct {
+	// URL is the CDN URL of the rendered GIF.
+	URL string `json:"url"`
+	// UID is the unique GIF ID.
+	UID string `json:"uid"`
+	// Width is the width of the rendered GIF in pixels.
+	Width int `json:"width"`
+	// Height is the height of the rendered GIF in pixels.
+	Height int `json:"height"`
+	// AnimationLength is the animation length (in milliseconds).
+	AnimationLength int `json:"animationLength"`
+}
+
+// gifEnvelope is the raw {gif: {...}} response from POST /gif.
+type gifEnvelope struct {
+	GIF GIFResult `json:"gif"`
+}
+
+// RenderGIF renders an animated GIF from raw HTML, a live URL, or a template.
+//
+// POST /gif — the {gif: {...}} envelope is flattened to a *GIFResult. Provide
+// exactly one source: HTML, URL, or TemplateID.
+func (c *Client) RenderGIF(ctx context.Context, opts *GIFOptions) (*GIFResult, error) {
+	quality := string(opts.Quality)
+	if quality == "" {
+		quality = string(GIFQualityMedium)
+	}
+
+	body := map[string]interface{}{
+		"quality": quality,
 	}
 	if opts.Width > 0 {
-		payload["width"] = opts.Width
+		body["width"] = opts.Width
 	}
 	if opts.Height > 0 {
-		payload["height"] = opts.Height
+		body["height"] = opts.Height
+	}
+	if opts.HTML != "" {
+		body["html"] = opts.HTML
+	}
+	if opts.URL != "" {
+		body["url"] = opts.URL
+	}
+	if opts.TemplateID != "" {
+		// The /gif endpoint uses the request key "template" (not "templateId").
+		body["template"] = opts.TemplateID
+	}
+	if opts.Variables != nil {
+		body["variables"] = opts.Variables
 	}
 
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("marshal request: %w", err)
-	}
-
-	resp, err := c.doRequest(ctx, "POST", "/render/stream", body)
-	if err != nil {
+	var envelope gifEnvelope
+	if err := c.do(ctx, http.MethodPost, "/gif", body, &envelope); err != nil {
 		return nil, err
 	}
-
-	return resp.Body, nil
+	return &envelope.GIF, nil
 }
 
-// RenderBatch renders multiple images in a batch.
-func (c *Client) RenderBatch(ctx context.Context, opts *BatchRenderOptions) (*BatchRenderResult, error) {
-	body, err := json.Marshal(opts)
-	if err != nil {
-		return nil, fmt.Errorf("marshal request: %w", err)
+// -----------------------------------------------------------------------------
+// Batch rendering (async)
+// -----------------------------------------------------------------------------
+
+// BatchOptions are the parameters for an async batch render
+// (POST /templates/:uid/batch-render).
+type BatchOptions struct {
+	// TemplateID is the UID of the template to render (required).
+	TemplateID string
+
+	// VariableSets is the list of variable sets — one render per set (max 100).
+	VariableSets []map[string]interface{}
+
+	// Format is the output format (default: png).
+	Format ImageFormat
+
+	// Quality is the render quality for raster/JPEG output (0.1-1.0, default 0.9).
+	Quality float64
+
+	// Concurrency is the maximum number of parallel renders (1-10, default 5).
+	Concurrency int
+
+	// Layout renders a single named layout variant for every item.
+	Layout string
+
+	// Layouts renders multiple named layout variants for every item (max 20).
+	Layouts []string
+}
+
+// BatchJob is the result of submitting a batch render. The job runs
+// asynchronously — poll GetBatchResults with BatchID to track progress.
+type BatchJob struct {
+	// BatchID is the unique batch job ID — pass it to GetBatchResults.
+	BatchID string `json:"batchId"`
+	// Status is the initial job status (typically "pending").
+	Status string `json:"status"`
+	// TotalItems is the number of items queued.
+	TotalItems int `json:"totalItems"`
+	// Message is an optional human-readable status message.
+	Message string `json:"message"`
+}
+
+// RenderBatch submits an async batch render of a template across many variable
+// sets.
+//
+// POST /templates/:uid/batch-render — returns {batchId, status, totalItems}
+// immediately (HTTP 202). Poll GetBatchResults to track progress. Rendered
+// URLs are NOT returned by the poll endpoint; they are delivered via the
+// render.completed webhook.
+func (c *Client) RenderBatch(ctx context.Context, opts *BatchOptions) (*BatchJob, error) {
+	format := string(opts.Format)
+	if format == "" {
+		format = string(FormatPNG)
 	}
 
-	resp, err := c.doRequest(ctx, "POST", "/render/batch", body)
-	if err != nil {
+	body := map[string]interface{}{
+		"variableSets": opts.VariableSets,
+		"format":       format,
+	}
+	if opts.Quality > 0 {
+		body["quality"] = opts.Quality
+	}
+	if opts.Concurrency > 0 {
+		body["concurrency"] = opts.Concurrency
+	}
+	if opts.Layout != "" {
+		body["layout"] = opts.Layout
+	}
+	if len(opts.Layouts) > 0 {
+		body["layouts"] = opts.Layouts
+	}
+
+	path := "/templates/" + url.PathEscape(opts.TemplateID) + "/batch-render"
+
+	var job BatchJob
+	if err := c.do(ctx, http.MethodPost, path, body, &job); err != nil {
 		return nil, err
+	}
+	return &job, nil
+}
+
+// BatchItemStatus is the status of a single item within a batch job.
+//
+// NOTE: batch results do NOT include rendered URLs — those are delivered via
+// the render.completed webhook. Each item reports only its index, success, and
+// the variable names it used (plus an error message on failure).
+type BatchItemStatus struct {
+	// Index is the zero-based index of this item in the batch.
+	Index int `json:"index"`
+	// Success indicates whether this item rendered successfully.
+	Success bool `json:"success"`
+	// Variables lists the variable names used for this item.
+	Variables []string `json:"variables"`
+	// Error is the error message (present on failed items).
+	Error string `json:"error"`
+}
+
+// BatchResults is the full status and progress of a batch job
+// (GET /templates/batch/:batchId/results).
+type BatchResults struct {
+	// BatchID is the unique batch job ID.
+	BatchID string `json:"batchId"`
+	// Status is the current job status (pending, processing, completed,
+	// failed, partial, cancelled).
+	Status string `json:"status"`
+	// Progress is the completion percentage (0-100).
+	Progress int `json:"progress"`
+	// TotalItems is the total number of items in the batch.
+	TotalItems int `json:"totalItems"`
+	// CompletedItems is the number of items completed so far.
+	CompletedItems int `json:"completedItems"`
+	// FailedItems is the number of items that failed.
+	FailedItems int `json:"failedItems"`
+	// Results holds the per-item success records (no URLs).
+	Results []BatchItemStatus `json:"results"`
+	// Errors holds the per-item failure records.
+	Errors []BatchItemStatus `json:"errors"`
+	// CreatedAt is the ISO timestamp of when the batch was created.
+	CreatedAt string `json:"createdAt"`
+	// StartedAt is the ISO timestamp of when processing started.
+	StartedAt string `json:"startedAt"`
+	// CompletedAt is the ISO timestamp of when the batch completed.
+	CompletedAt string `json:"completedAt"`
+}
+
+// GetBatchResults gets the status, progress, and per-item results of a batch
+// job.
+//
+// GET /templates/batch/:batchId/results. Results carry {index, success,
+// variables} (and error on failures) but NOT rendered URLs.
+func (c *Client) GetBatchResults(ctx context.Context, batchID string) (*BatchResults, error) {
+	path := "/templates/batch/" + url.PathEscape(batchID) + "/results"
+
+	var results BatchResults
+	if err := c.do(ctx, http.MethodGet, path, nil, &results); err != nil {
+		return nil, err
+	}
+	return &results, nil
+}
+
+// -----------------------------------------------------------------------------
+// Template CRUD
+// -----------------------------------------------------------------------------
+
+// TemplateVariableDefinition is a variable declared on a template. Unknown
+// engine-specific fields are preserved in Extra.
+type TemplateVariableDefinition struct {
+	// Name is the variable name (referenced in the template as {{name}}).
+	Name string `json:"name"`
+	// Type is the variable type.
+	Type string `json:"type,omitempty"`
+	// DefaultValue is used when the variable is not supplied.
+	DefaultValue interface{} `json:"defaultValue,omitempty"`
+	// Description is a human-readable description.
+	Description string `json:"description,omitempty"`
+	// Validation holds validation rules (e.g. required, minLength, maxLength).
+	Validation map[string]interface{} `json:"validation,omitempty"`
+}
+
+// Template is the template information returned by GetTemplate / CreateTemplate
+// / ListTemplates.
+//
+// The API keys templates by UID (not id) and declares variables in
+// VariableDefinitions. Unknown engine fields are preserved in Extra.
+type Template struct {
+	// UID is the unique template ID.
+	UID string `json:"uid"`
+	// Name is the template name.
+	Name string `json:"name,omitempty"`
+	// HTML is the raw HTML body (for html-engine templates).
+	HTML string `json:"html,omitempty"`
+	// Width is the default width in pixels.
+	Width int `json:"width,omitempty"`
+	// Height is the default height in pixels.
+	Height int `json:"height,omitempty"`
+	// Engine is the rendering engine ("html" | "fabric").
+	Engine string `json:"engine,omitempty"`
+	// OutputFormat is the output format ("image" | "pdf").
+	OutputFormat string `json:"outputFormat,omitempty"`
+	// Variables is the legacy flat list of variable names discovered in the body.
+	Variables []string `json:"variables,omitempty"`
+	// VariableDefinitions holds the structured variable definitions.
+	VariableDefinitions []TemplateVariableDefinition `json:"variableDefinitions,omitempty"`
+	// Thumbnail is the thumbnail URL.
+	Thumbnail string `json:"thumbnail,omitempty"`
+	// CreatedAt is the creation timestamp.
+	CreatedAt string `json:"createdAt,omitempty"`
+	// UpdatedAt is the last update timestamp.
+	UpdatedAt string `json:"updatedAt,omitempty"`
+	// Extra holds any additional pass-through fields the API returns.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+// templateAlias avoids infinite recursion in (Un)marshalJSON for Template.
+type templateAlias Template
+
+// UnmarshalJSON decodes a Template, capturing any unknown fields into Extra so
+// engine-specific data is never lost.
+func (t *Template) UnmarshalJSON(data []byte) error {
+	var alias templateAlias
+	if err := json.Unmarshal(data, &alias); err != nil {
+		return err
+	}
+	*t = Template(alias)
+
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	for _, known := range []string{
+		"uid", "name", "html", "width", "height", "engine", "outputFormat",
+		"variables", "variableDefinitions", "thumbnail", "createdAt", "updatedAt",
+	} {
+		delete(raw, known)
+	}
+	if len(raw) > 0 {
+		t.Extra = raw
+	}
+	return nil
+}
+
+// templateEnvelope is the {template: {...}} wrapper returned by GetTemplate /
+// CreateTemplate.
+type templateEnvelope struct {
+	Template Template `json:"template"`
+}
+
+// GetTemplate gets a single template by its UID.
+//
+// GET /templates/:uid — unwraps the {template} envelope.
+func (c *Client) GetTemplate(ctx context.Context, uid string) (*Template, error) {
+	path := "/templates/" + url.PathEscape(uid)
+
+	var envelope templateEnvelope
+	if err := c.do(ctx, http.MethodGet, path, nil, &envelope); err != nil {
+		return nil, err
+	}
+	return &envelope.Template, nil
+}
+
+// Pagination is the pagination metadata returned by ListTemplates.
+type Pagination struct {
+	Page       int  `json:"page"`
+	Limit      int  `json:"limit"`
+	Total      int  `json:"total"`
+	TotalPages int  `json:"totalPages"`
+	HasNext    bool `json:"hasNext"`
+	HasPrev    bool `json:"hasPrev"`
+}
+
+// TemplateList is the result of listing templates (GET /templates).
+type TemplateList struct {
+	// Templates holds the templates on this page.
+	Templates []Template `json:"templates"`
+	// Pagination holds the pagination metadata.
+	Pagination Pagination `json:"pagination"`
+}
+
+// ListTemplatesOptions are the parameters for listing templates
+// (GET /templates).
+type ListTemplatesOptions struct {
+	// Page is the 1-based page number (default: 1).
+	Page int
+	// Limit is the number of items per page (max 100, default 12).
+	Limit int
+	// Sort is the sort order ("newest" | "oldest" | "name").
+	Sort string
+}
+
+// ListTemplates lists templates in your account.
+//
+// GET /templates — returns {templates, pagination}.
+func (c *Client) ListTemplates(ctx context.Context, opts *ListTemplatesOptions) (*TemplateList, error) {
+	path := "/templates"
+	if opts != nil {
+		q := url.Values{}
+		if opts.Page > 0 {
+			q.Set("page", strconv.Itoa(opts.Page))
+		}
+		if opts.Limit > 0 {
+			q.Set("limit", strconv.Itoa(opts.Limit))
+		}
+		if opts.Sort != "" {
+			q.Set("sort", opts.Sort)
+		}
+		if encoded := q.Encode(); encoded != "" {
+			path += "?" + encoded
+		}
+	}
+
+	var list TemplateList
+	if err := c.do(ctx, http.MethodGet, path, nil, &list); err != nil {
+		return nil, err
+	}
+	return &list, nil
+}
+
+// CreateTemplateOptions are the parameters for creating a template
+// (POST /templates).
+type CreateTemplateOptions struct {
+	// HTML is the raw HTML body. Variables are auto-discovered from
+	// {{variableName}} tokens when VariableDefinitions is omitted.
+	HTML string
+	// Name is the template name.
+	Name string
+	// Width is the default width in pixels.
+	Width int
+	// Height is the default height in pixels.
+	Height int
+	// VariableDefinitions are explicit variable definitions (auto-extracted
+	// from HTML when omitted).
+	VariableDefinitions []TemplateVariableDefinition
+	// OutputFormat is the output format ("image" | "pdf", default: image).
+	OutputFormat string
+}
+
+// CreateTemplate creates a template from HTML. Variables are auto-discovered
+// from {{variableName}} tokens in the HTML body.
+//
+// POST /templates — unwraps the {template} envelope.
+func (c *Client) CreateTemplate(ctx context.Context, opts *CreateTemplateOptions) (*Template, error) {
+	body := map[string]interface{}{
+		"html": opts.HTML,
+	}
+	if opts.Name != "" {
+		body["name"] = opts.Name
+	}
+	if opts.Width > 0 {
+		body["width"] = opts.Width
+	}
+	if opts.Height > 0 {
+		body["height"] = opts.Height
+	}
+	if len(opts.VariableDefinitions) > 0 {
+		body["variableDefinitions"] = opts.VariableDefinitions
+	}
+	if opts.OutputFormat != "" {
+		body["outputFormat"] = opts.OutputFormat
+	}
+
+	var envelope templateEnvelope
+	if err := c.do(ctx, http.MethodPost, "/templates", body, &envelope); err != nil {
+		return nil, err
+	}
+	return &envelope.Template, nil
+}
+
+// -----------------------------------------------------------------------------
+// Internals
+// -----------------------------------------------------------------------------
+
+// do performs an authenticated JSON request, decoding a successful response
+// into out and mapping HTTP errors to typed PictifyErrors. Nil body fields are
+// already stripped by the callers (maps only include set fields), and any nil
+// values in the map are removed before sending so the backend applies its
+// defaults.
+func (c *Client) do(ctx context.Context, method, path string, body map[string]interface{}, out interface{}) error {
+	var payload []byte
+	if body != nil {
+		stripNil(body)
+		b, err := json.Marshal(body)
+		if err != nil {
+			return fmt.Errorf("marshal request: %w", err)
+		}
+		payload = b
+	}
+
+	resp, err := c.doRequest(ctx, method, path, payload)
+	if err != nil {
+		return err
 	}
 	defer resp.Body.Close()
 
-	var result BatchRenderResult
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, fmt.Errorf("decode response: %w", err)
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return &NetworkError{Err: err}
 	}
 
-	return &result, nil
+	if resp.StatusCode >= 400 {
+		return decodeError(resp.StatusCode, data, resp.Status)
+	}
+
+	if out == nil {
+		return nil
+	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return fmt.Errorf("decode response: %w", err)
+	}
+	return nil
 }
 
-// RenderHTML renders an image directly from HTML without using a template.
-func (c *Client) RenderHTML(ctx context.Context, opts *HTMLRenderOptions) (*RenderResult, error) {
-	if opts.Width == 0 {
-		opts.Width = 1200
-	}
-	if opts.Height == 0 {
-		opts.Height = 630
-	}
-
-	body, err := json.Marshal(opts)
-	if err != nil {
-		return nil, fmt.Errorf("marshal request: %w", err)
-	}
-
-	resp, err := c.doRequest(ctx, "POST", "/render/html", body)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	var result RenderResult
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, fmt.Errorf("decode response: %w", err)
-	}
-
-	return &result, nil
-}
-
-// RenderGIF renders an animated GIF from a template or raw HTML.
-func (c *Client) RenderGIF(ctx context.Context, opts *GIFRenderOptions) (*GIFRenderResult, error) {
-	if len(opts.Frames) == 0 {
-		return nil, fmt.Errorf("at least one frame is required")
-	}
-	if len(opts.Frames) > 100 {
-		return nil, fmt.Errorf("GIF cannot exceed 100 frames")
-	}
-
-	if opts.Delay == 0 {
-		opts.Delay = 100
-	}
-
-	body, err := json.Marshal(opts)
-	if err != nil {
-		return nil, fmt.Errorf("marshal request: %w", err)
-	}
-
-	resp, err := c.doRequest(ctx, "POST", "/render/gif", body)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	var result GIFRenderResult
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, fmt.Errorf("decode response: %w", err)
-	}
-
-	return &result, nil
-}
-
-// GetTemplate retrieves template information.
-func (c *Client) GetTemplate(ctx context.Context, templateID string) (*Template, error) {
-	resp, err := c.doRequest(ctx, "GET", "/templates/"+templateID, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	var template Template
-	if err := json.NewDecoder(resp.Body).Decode(&template); err != nil {
-		return nil, fmt.Errorf("decode response: %w", err)
-	}
-
-	return &template, nil
-}
-
-// ListTemplates retrieves all templates.
-func (c *Client) ListTemplates(ctx context.Context, limit, offset int) ([]Template, error) {
-	path := fmt.Sprintf("/templates?limit=%d&offset=%d", limit, offset)
-	resp, err := c.doRequest(ctx, "GET", path, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	var result ListTemplatesResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, fmt.Errorf("decode response: %w", err)
-	}
-
-	return result.Templates, nil
-}
-
+// doRequest makes a raw HTTP request with auth headers, retrying on 5xx /
+// network failures with exponential backoff. 4xx responses are returned for
+// typed mapping by the caller and are never retried.
 func (c *Client) doRequest(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
 	var lastErr error
 
@@ -635,55 +893,106 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body []byte
 
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("User-Agent", "pictify-go/1.0.0")
+		req.Header.Set("User-Agent", "pictify-go/"+sdkVersion)
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			lastErr = &NetworkError{Err: err}
+			// Surface context cancellation/deadline as a TimeoutError; other
+			// transport failures as a NetworkError.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, &TimeoutError{
+					PictifyError: PictifyError{Message: ctxErr.Error()},
+					Err:          ctxErr,
+				}
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				lastErr = &TimeoutError{
+					PictifyError: PictifyError{Message: err.Error()},
+					Err:          err,
+				}
+			} else {
+				lastErr = &NetworkError{Err: err}
+			}
 			if attempt < c.maxRetries {
-				time.Sleep(time.Duration(1<<attempt) * time.Second)
+				if !sleepCtx(ctx, backoff(attempt)) {
+					return nil, ctxTimeoutErr(ctx)
+				}
 				continue
 			}
 			return nil, lastErr
 		}
 
-		if resp.StatusCode >= 400 {
-			defer resp.Body.Close()
-
-			bodyBytes, _ := io.ReadAll(resp.Body)
-			var errResp struct {
-				Message    string `json:"message"`
-				Error      string `json:"error"`
-				TemplateID string `json:"template_id"`
-				RetryAfter int    `json:"retry_after"`
-				RenderID   string `json:"render_id"`
+		// Retry on 5xx (server) errors.
+		if resp.StatusCode >= 500 && attempt < c.maxRetries {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("server error: %d", resp.StatusCode)
+			if !sleepCtx(ctx, backoff(attempt)) {
+				return nil, ctxTimeoutErr(ctx)
 			}
-			json.Unmarshal(bodyBytes, &errResp)
-
-			message := errResp.Message
-			if message == "" {
-				message = errResp.Error
-			}
-			if message == "" {
-				message = string(bodyBytes)
-			}
-
-			// Retry on 5xx or rate limit
-			if (resp.StatusCode >= 500 || resp.StatusCode == 429) && attempt < c.maxRetries {
-				delay := time.Duration(1<<attempt) * time.Second
-				if errResp.RetryAfter > 0 {
-					delay = time.Duration(errResp.RetryAfter) * time.Second
-				}
-				time.Sleep(delay)
-				continue
-			}
-
-			lastErr = createError(resp.StatusCode, message, errResp.TemplateID, errResp.RenderID, errResp.RetryAfter)
-			return nil, lastErr
+			continue
 		}
 
 		return resp, nil
 	}
 
 	return nil, lastErr
+}
+
+// decodeError decodes an error response body and maps it to a typed error.
+func decodeError(statusCode int, data []byte, statusText string) error {
+	body := &apiErrorBody{}
+	if len(data) > 0 {
+		// Decode known keys; ignore failures (non-JSON bodies fall back to text).
+		_ = json.Unmarshal(data, body)
+		var raw map[string]interface{}
+		if json.Unmarshal(data, &raw) == nil {
+			body.Details = raw
+		}
+		// If neither error nor message decoded but we have a body, use it as
+		// the message (matches "statusText" fallback for non-JSON responses).
+		if body.Error == "" && body.Message == "" {
+			if trimmed := strings.TrimSpace(string(data)); trimmed != "" && !strings.HasPrefix(trimmed, "{") {
+				body.Message = trimmed
+			}
+		}
+	}
+	return createErrorFromResponse(statusCode, body, statusText)
+}
+
+// stripNil removes keys whose value is nil so the backend applies its defaults.
+func stripNil(m map[string]interface{}) {
+	for k, v := range m {
+		if v == nil {
+			delete(m, k)
+		}
+	}
+}
+
+// backoff returns the exponential backoff duration for the given attempt.
+func backoff(attempt int) time.Duration {
+	return time.Duration(1<<attempt) * time.Second
+}
+
+// sleepCtx sleeps for d, returning false if the context is cancelled first.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// ctxTimeoutErr wraps a cancelled context as a TimeoutError.
+func ctxTimeoutErr(ctx context.Context) error {
+	err := ctx.Err()
+	if err == nil {
+		err = context.Canceled
+	}
+	return &TimeoutError{
+		PictifyError: PictifyError{Message: err.Error()},
+		Err:          err,
+	}
 }
