@@ -1,11 +1,11 @@
 # Pictify Go SDK
 
-Official Go SDK for [Pictify](https://pictify.io) - Generate images from HTML templates.
+Official Go SDK for [Pictify](https://pictify.io) — generate images, PDFs, and GIFs from raw HTML, live URLs, and reusable templates.
 
 ## Installation
 
 ```bash
-go get github.com/pictify/pictify-go
+go get github.com/pictify-io/pictify-go
 ```
 
 ## Quick Start
@@ -18,184 +18,232 @@ import (
     "fmt"
     "log"
 
-    "github.com/pictify/pictify-go"
+    "github.com/pictify-io/pictify-go"
 )
 
 func main() {
     client := pictify.NewClient("your-api-key")
 
-    result, err := client.Render(context.Background(), &pictify.RenderOptions{
-        TemplateID: "your-template-id",
-        Variables: map[string]interface{}{
-            "title":    "Hello World",
-            "subtitle": "Generated with Pictify",
-        },
+    // Render raw HTML to a PNG.
+    img, err := client.RenderHTML(context.Background(), &pictify.RenderHTMLOptions{
+        HTML:   `<div style="font-size:48px;padding:40px">Hello World</div>`,
+        Width:  1200,
+        Height: 630,
     })
     if err != nil {
         log.Fatal(err)
     }
-
-    fmt.Println(result.ImageURL)
+    fmt.Println(img.URL)
 }
 ```
 
-## Features
+## API
 
-### Render Options
+The SDK talks to the Pictify API at `https://api.pictify.io`. Every call sends `Authorization: Bearer <api-key>`.
+
+| Method | Endpoint | Returns |
+|---|---|---|
+| `RenderHTML` | `POST /image` | `*ImageResult` `{URL, ID, CreatedAt}` |
+| `RenderURL` | `POST /image` | `*ImageResult` |
+| `Render` | `POST /templates/{uid}/render` | `*RenderResult` (results[] envelope) |
+| `RenderLayouts` | `POST /templates/{uid}/render` | `*RenderResult` |
+| `RenderGIF` | `POST /gif` | `*GIFResult` (flattened) |
+| `RenderBatch` | `POST /templates/{uid}/batch-render` | `*BatchJob` (async, HTTP 202) |
+| `GetBatchResults` | `GET /templates/batch/{id}/results` | `*BatchResults` |
+| `GetTemplate` | `GET /templates/{uid}` | `*Template` (unwrapped) |
+| `ListTemplates` | `GET /templates` | `*TemplateList` `{Templates, Pagination}` |
+| `CreateTemplate` | `POST /templates` | `*Template` (unwrapped) |
+
+## Render an image from HTML
+
+`POST /image` — returns `{URL, ID, CreatedAt}`.
+
+```go
+img, err := client.RenderHTML(ctx, &pictify.RenderHTMLOptions{
+    HTML:     `<div class="card">Hello</div>`,
+    CSS:      ".card { padding: 40px; color: #0ea5e9; }", // injected as <style> before <html>
+    Width:    1200,                                       // default 1280
+    Height:   630,                                        // default 720
+    Selector: ".card",                                    // optional: crop to an element
+    Format:   pictify.FormatPNG,                          // png (default), jpg, jpeg, webp, pdf
+})
+if err != nil {
+    log.Fatal(err)
+}
+fmt.Println(img.URL)
+```
+
+The `/image` endpoint accepts a single `html` field, so any `CSS` you pass is injected into a `<style>` tag prepended to the HTML. `Format` maps to the endpoint's `fileExtension`.
+
+## Screenshot a live URL
+
+`POST /image` with a `url`.
+
+```go
+img, err := client.RenderURL(ctx, &pictify.RenderURLOptions{
+    URL:    "https://example.com",
+    Width:  1280,
+    Height: 720,
+})
+if err != nil {
+    log.Fatal(err)
+}
+fmt.Println(img.URL)
+```
+
+## Render a template
+
+`POST /templates/{uid}/render` — returns a `results[]` envelope. Use `result.URL()` for the first result's URL.
 
 ```go
 result, err := client.Render(ctx, &pictify.RenderOptions{
-    TemplateID:        "your-template-id",
-    Variables:         map[string]interface{}{"title": "Hello"},
-    Format:            pictify.FormatPNG,  // png, jpg, jpeg, webp, gif, pdf
-    Width:             1200,               // Output width
-    Height:            630,                // Output height
-    DeviceScaleFactor: 2.0,                // Retina images
-    Transparent:       true,               // Transparent background
-    Quality:           90,                 // JPEG/WebP quality
-})
-```
-
-### Stream Response
-
-```go
-reader, err := client.RenderStream(ctx, &pictify.RenderOptions{
-    TemplateID: "your-template-id",
-    Variables:  map[string]interface{}{"title": "Hello"},
+    TemplateID: "your-template-uid",
+    Variables:  map[string]interface{}{"name": "Ada", "company": "Pictify"},
+    Format:     pictify.FormatPNG, // template renders also support pdf
+    Quality:    0.9,               // 0.1–1.0 for raster output
 })
 if err != nil {
     log.Fatal(err)
 }
-defer reader.Close()
-
-// Write to file
-file, _ := os.Create("output.png")
-defer file.Close()
-io.Copy(file, reader)
-```
-
-### Layout Variants
-
-Templates can have multiple layout variants (e.g. landscape, square, story) created via AI Resize in the Pictify editor. You can render a specific layout or multiple layouts in a single call.
-
-```go
-// Render a single layout variant
-result, err := client.Render(ctx, &pictify.RenderOptions{
-    TemplateID: "your-template-id",
-    Variables:  map[string]interface{}{"title": "Hello World"},
-    Layout:     "twitter-post",
-})
-if err != nil {
-    log.Fatal(err)
-}
-fmt.Println(result.Results[0].URL) // URL for the twitter-post variant
-
-// Render multiple layout variants at once
-result, err = client.Render(ctx, &pictify.RenderOptions{
-    TemplateID: "your-template-id",
-    Variables:  map[string]interface{}{"title": "Hello World"},
-    Layouts:    []string{"default", "twitter-post", "instagram-story"},
-})
-if err != nil {
-    log.Fatal(err)
-}
+fmt.Println(result.URL())          // results[0].url
 for _, item := range result.Results {
     fmt.Printf("%s: %s (%dx%d)\n", item.Layout, item.URL, item.Width, item.Height)
 }
 ```
 
-The render response always includes a `Results` slice of `RenderResultItem` structs, each containing `Layout`, `URL`, `Width`, `Height`, and `Format`. The convenience method `result.URL()` returns the URL of the first result for backward compatibility.
+### Layout variants
 
-### Batch Rendering
+Templates can have multiple layout variants (e.g. landscape, square, story) created via AI Resize in the Pictify editor. Render several at once with `RenderLayouts` (max 20). Use `"default"` for the base layout. Layouts that can't be rendered are returned in `result.Errors` rather than failing the whole call.
 
 ```go
-batch, err := client.RenderBatch(ctx, &pictify.BatchRenderOptions{
-    TemplateID: "your-template-id",
-    Items: []pictify.BatchItem{
-        {Variables: map[string]interface{}{"title": "Image 1"}},
-        {Variables: map[string]interface{}{"title": "Image 2"}},
-        {Variables: map[string]interface{}{"title": "Image 3"}},
-    },
-    Format: pictify.FormatPNG,
-})
+result, err := client.RenderLayouts(ctx, &pictify.RenderOptions{
+    TemplateID: "your-template-uid",
+    Variables:  map[string]interface{}{"name": "Ada", "company": "Pictify"},
+}, []string{"default", "twitter-post", "instagram-story"})
 if err != nil {
     log.Fatal(err)
 }
-
-// Each item contains a nested Results slice (one entry per layout)
-for _, item := range batch.Results {
-    fmt.Printf("Item %d: success=%v\n", item.Index, item.Success)
-    for _, r := range item.Results {
-        fmt.Printf("  %s (%dx%d): %s\n", r.Layout, r.Width, r.Height, r.URL)
-    }
-}
-```
-
-#### Batch with layouts
-
-Pass `Layout` for a single variant or `Layouts` for multiple variants across all batch items:
-
-```go
-// Single layout for all batch items
-result, err := client.RenderBatch(ctx, &pictify.BatchRenderOptions{
-    TemplateID: "your-template-id",
-    Items: []pictify.BatchItem{
-        {Variables: map[string]interface{}{"title": "Card 1"}},
-        {Variables: map[string]interface{}{"title": "Card 2"}},
-    },
-    Layout: "twitter-post",
-})
-
-// Multiple layouts for all batch items
-result, err = client.RenderBatch(ctx, &pictify.BatchRenderOptions{
-    TemplateID: "your-template-id",
-    Items: []pictify.BatchItem{
-        {Variables: map[string]interface{}{"title": "Card 1"}},
-        {Variables: map[string]interface{}{"title": "Card 2"}},
-    },
-    Layouts: []string{"default", "twitter-post"},
-})
-
-// Access per-item, per-layout results
 for _, item := range result.Results {
-    for _, r := range item.Results {
-        fmt.Printf("Item %d / %s: %s\n", item.Index, r.Layout, r.URL)
-    }
-    for _, e := range item.Errors {
-        fmt.Printf("Item %d / %s failed: %s\n", item.Index, e.Layout, e.Error)
-    }
+    fmt.Printf("%s: %s\n", item.Layout, item.URL)
+}
+for _, e := range result.Errors {
+    fmt.Printf("layout %s failed: %s\n", e.Layout, e.Error)
 }
 ```
 
-### Template Management
+## Render an animated GIF
+
+`POST /gif` — provide exactly one source (`HTML`, `URL`, or `TemplateID`). The API's nested `{gif: {...}}` envelope is flattened into `*GIFResult`.
 
 ```go
-// Get template details
-template, err := client.GetTemplate(ctx, "your-template-id")
+gif, err := client.RenderGIF(ctx, &pictify.GIFOptions{
+    HTML: `<style>@keyframes p{0%{opacity:.2}50%{opacity:1}100%{opacity:.2}}` +
+        `div{font-size:40px;padding:30px;animation:p 2s infinite}</style>` +
+        `<div>Hi</div>`,
+    Width:   400,                     // default 800
+    Height:  200,                     // default 600
+    Quality: pictify.GIFQualityLow,   // low | medium (default) | high
+})
 if err != nil {
     log.Fatal(err)
 }
-fmt.Printf("Template: %s\n", template.Name)
-for _, v := range template.Variables {
+fmt.Println(gif.URL, gif.UID, gif.AnimationLength)
+```
+
+To render a GIF from a template, set `TemplateID` (and optionally `Variables`). The source must be animated; a static source returns a render error.
+
+## Batch rendering (async)
+
+`POST /templates/{uid}/batch-render` returns immediately (HTTP 202) with a `BatchID`. The job runs asynchronously — poll `GetBatchResults` to track progress.
+
+> Rendered URLs are **not** returned by the poll endpoint; they are delivered via the `render.completed` webhook. The poll response reports each item's `Index`, `Success`, and variable names (plus an `Error` on failures).
+
+```go
+job, err := client.RenderBatch(ctx, &pictify.BatchOptions{
+    TemplateID: "your-template-uid",
+    VariableSets: []map[string]interface{}{
+        {"name": "Ada", "company": "Pictify"},
+        {"name": "Grace", "company": "Pictify"},
+    },
+    Format:      pictify.FormatPNG,
+    Concurrency: 5, // 1–10, default 5
+})
+if err != nil {
+    log.Fatal(err)
+}
+fmt.Printf("batch %s: %s (%d items)\n", job.BatchID, job.Status, job.TotalItems)
+
+results, err := client.GetBatchResults(ctx, job.BatchID)
+if err != nil {
+    log.Fatal(err)
+}
+fmt.Printf("status=%s completed=%d/%d failed=%d\n",
+    results.Status, results.CompletedItems, results.TotalItems, results.FailedItems)
+```
+
+## Template management
+
+```go
+// Create a template from HTML. Variables are auto-discovered from {{name}} tokens.
+tmpl, err := client.CreateTemplate(ctx, &pictify.CreateTemplateOptions{
+    HTML:   `<div style="padding:20px">Hi {{firstName}}</div>`,
+    Name:   "Welcome Card",
+    Width:  600,
+    Height: 200,
+})
+if err != nil {
+    log.Fatal(err)
+}
+fmt.Println(tmpl.UID)
+for _, v := range tmpl.VariableDefinitions {
     fmt.Printf("  - %s (%s)\n", v.Name, v.Type)
 }
 
-// List all templates
-templates, err := client.ListTemplates(ctx, 100, 0)
+// Fetch a single template by UID.
+tmpl, err = client.GetTemplate(ctx, "your-template-uid")
 if err != nil {
     log.Fatal(err)
 }
-for _, t := range templates {
-    fmt.Printf("%s: %s\n", t.ID, t.Name)
+fmt.Printf("%s: %s (%dx%d)\n", tmpl.UID, tmpl.Name, tmpl.Width, tmpl.Height)
+
+// List templates with pagination.
+list, err := client.ListTemplates(ctx, &pictify.ListTemplatesOptions{
+    Page:  1,
+    Limit: 20,           // max 100, default 12
+    Sort:  "newest",     // newest | oldest | name
+})
+if err != nil {
+    log.Fatal(err)
 }
+for _, t := range list.Templates {
+    fmt.Printf("%s: %s\n", t.UID, t.Name)
+}
+fmt.Printf("page %d of %d (%d total)\n",
+    list.Pagination.Page, list.Pagination.TotalPages, list.Pagination.Total)
 ```
 
-## Error Handling
+`Template` keys by `UID` (not `id`) and declares variables in `VariableDefinitions`. Any unknown engine-specific fields are preserved in `Template.Extra` (a `map[string]json.RawMessage`).
+
+## Error handling
+
+HTTP errors are mapped to typed errors. Each one embeds `*PictifyError`, so you can match either the concrete type or the base with `errors.As`. The error message resolves as `body.error` → `body.message` → HTTP status text.
+
+| Status | Error type |
+|---|---|
+| 401 | `*AuthenticationError` |
+| 402 | `*QuotaExceededError` |
+| 404 | `*TemplateNotFoundError` |
+| 422 / other 4xx | `*RenderError` (422 carries field-level `Errors`) |
+| 429 | `*QuotaExceededError` (when `code == "quota_exceeded"`) or `*RateLimitError` |
+| 5xx | `*ServerError` |
+| transport failure | `*NetworkError` |
+| timeout / context deadline | `*TimeoutError` |
 
 ```go
 import (
     "errors"
-    "github.com/pictify/pictify-go"
+
+    "github.com/pictify-io/pictify-go"
 )
 
 result, err := client.Render(ctx, opts)
@@ -205,26 +253,31 @@ if err != nil {
     var rateLimitErr *pictify.RateLimitError
     var quotaErr *pictify.QuotaExceededError
     var renderErr *pictify.RenderError
+    var serverErr *pictify.ServerError
     var networkErr *pictify.NetworkError
 
     switch {
     case errors.As(err, &authErr):
-        log.Println("Invalid API key")
+        log.Println("invalid API key")
     case errors.As(err, &notFoundErr):
-        log.Printf("Template not found: %s", notFoundErr.TemplateID)
+        log.Println("template not found")
     case errors.As(err, &rateLimitErr):
-        log.Printf("Rate limited. Retry after: %ds", rateLimitErr.RetryAfter)
+        log.Printf("rate limited; retry after %ds", rateLimitErr.RetryAfter)
     case errors.As(err, &quotaErr):
-        log.Println("Quota exceeded")
+        log.Println("render quota exceeded")
     case errors.As(err, &renderErr):
-        log.Printf("Render failed: %s", renderErr.Message)
+        log.Printf("render failed: %s (%v)", renderErr.Message, renderErr.Errors)
+    case errors.As(err, &serverErr):
+        log.Printf("server error: %s", serverErr.Message)
     case errors.As(err, &networkErr):
-        log.Printf("Network error: %v", networkErr.Err)
+        log.Printf("network error: %v", networkErr.Err)
     default:
-        log.Printf("Error: %v", err)
+        log.Printf("error: %v", err)
     }
 }
 ```
+
+Only 5xx and network failures are retried (with exponential backoff); 4xx responses are never retried.
 
 ## Configuration
 
@@ -232,7 +285,7 @@ if err != nil {
 client := pictify.NewClient(
     "your-api-key",
     pictify.WithBaseURL("https://api.pictify.io"),
-    pictify.WithTimeout(30 * time.Second),
+    pictify.WithTimeout(30*time.Second),
     pictify.WithMaxRetries(3),
     pictify.WithHTTPClient(&http.Client{
         Transport: &http.Transport{
@@ -243,68 +296,16 @@ client := pictify.NewClient(
 )
 ```
 
-## Framework Examples
+## Testing
 
-### net/http Handler
+```bash
+# Unit tests (mocked, no network).
+go test ./...
 
-```go
-func ogImageHandler(w http.ResponseWriter, r *http.Request) {
-    ctx := r.Context()
-    title := r.URL.Query().Get("title")
-
-    reader, err := client.RenderStream(ctx, &pictify.RenderOptions{
-        TemplateID: "your-template-id",
-        Variables:  map[string]interface{}{"title": title},
-        Format:     pictify.FormatPNG,
-    })
-    if err != nil {
-        http.Error(w, err.Error(), http.StatusInternalServerError)
-        return
-    }
-    defer reader.Close()
-
-    w.Header().Set("Content-Type", "image/png")
-    io.Copy(w, reader)
-}
-```
-
-### Gin Handler
-
-```go
-func ogImageHandler(c *gin.Context) {
-    title := c.Query("title")
-
-    reader, err := client.RenderStream(c.Request.Context(), &pictify.RenderOptions{
-        TemplateID: "your-template-id",
-        Variables:  map[string]interface{}{"title": title},
-    })
-    if err != nil {
-        c.JSON(500, gin.H{"error": err.Error()})
-        return
-    }
-    defer reader.Close()
-
-    c.DataFromReader(200, -1, "image/png", reader, nil)
-}
-```
-
-### Echo Handler
-
-```go
-func ogImageHandler(c echo.Context) error {
-    title := c.QueryParam("title")
-
-    reader, err := client.RenderStream(c.Request().Context(), &pictify.RenderOptions{
-        TemplateID: "your-template-id",
-        Variables:  map[string]interface{}{"title": title},
-    })
-    if err != nil {
-        return c.JSON(500, map[string]string{"error": err.Error()})
-    }
-    defer reader.Close()
-
-    return c.Stream(200, "image/png", reader)
-}
+# Integration tests (real API; consumes quota). Excluded from the default run
+# by the `integration` build tag.
+PICTIFY_API_KEY=sk_xxx PICTIFY_TEMPLATE_ID=your-template-uid \
+  go test -tags=integration -v ./...
 ```
 
 ## License
