@@ -176,6 +176,33 @@ func TestCreateErrorFromResponse_MessagePrecedence(t *testing.T) {
 		t.Errorf("expected body.message, got %q", err.Error())
 	}
 
+	// A list of string errors with no error/message joins into the message —
+	// the video compile gate's 422 shape, where the strings are the fix
+	// instructions.
+	err = createErrorFromResponse(422, &apiErrorBody{
+		Errors: []interface{}{"Import from x not allowed", "schema missing default"},
+	}, "statustext")
+	if !strings.Contains(err.Error(), "Import from x not allowed; schema missing default") {
+		t.Errorf("expected joined string errors as message, got %q", err.Error())
+	}
+
+	// body.message still wins over string errors.
+	err = createErrorFromResponse(422, &apiErrorBody{
+		Message: "from-message",
+		Errors:  []interface{}{"a", "b"},
+	}, "")
+	if !strings.Contains(err.Error(), "from-message") || strings.Contains(err.Error(), "a; b") {
+		t.Errorf("expected body.message to win over string errors, got %q", err.Error())
+	}
+
+	// Non-string errors (field-level objects) never join.
+	err = createErrorFromResponse(422, &apiErrorBody{
+		Errors: []interface{}{map[string]interface{}{"field": "name"}},
+	}, "Unprocessable Entity")
+	if !strings.Contains(err.Error(), "Unprocessable Entity") {
+		t.Errorf("expected statusText fallback for non-string errors, got %q", err.Error())
+	}
+
 	// statusText used when both are empty.
 	err = createErrorFromResponse(400, &apiErrorBody{}, "Bad Request")
 	if !strings.Contains(err.Error(), "Bad Request") {

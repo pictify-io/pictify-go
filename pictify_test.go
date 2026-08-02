@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -825,6 +826,436 @@ func TestCreateTemplate_ValidationError(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
+// Video templates
+// -----------------------------------------------------------------------------
+
+func TestListVideoTemplates_UnwrapsEnvelope(t *testing.T) {
+	rec := &recordingHandler{}
+	srv := newServer(t, capture(t, rec, 200, map[string]interface{}{
+		"templates": []interface{}{
+			map[string]interface{}{
+				"uid": "vt_1", "name": "Promo", "kind": "tsx",
+				"width": 1080, "height": 1080, "fps": 30, "durationInFrames": 240,
+				"posterUrl": "https://cdn.pictify.io/poster.png",
+				"variableDefinitions": []interface{}{
+					map[string]interface{}{"name": "title", "type": "string"},
+				},
+				// Unknown field -> Extra.
+				"createdAt": "2026-08-01T00:00:00Z",
+			},
+			map[string]interface{}{"uid": "vt_2", "name": "Story", "kind": "timeline"},
+		},
+	}))
+
+	templates, err := newClient(t, srv).ListVideoTemplates(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if rec.method != http.MethodGet || rec.path != "/video/templates" {
+		t.Errorf("expected GET /video/templates, got %s %s", rec.method, rec.path)
+	}
+	if len(templates) != 2 {
+		t.Fatalf("expected 2 templates, got %d", len(templates))
+	}
+	vt := templates[0]
+	if vt.UID != "vt_1" || vt.Kind != "tsx" || vt.FPS != 30 || vt.DurationInFrames != 240 {
+		t.Errorf("unexpected template: %+v", vt)
+	}
+	if vt.PosterURL != "https://cdn.pictify.io/poster.png" {
+		t.Errorf("posterUrl = %q", vt.PosterURL)
+	}
+	if len(vt.VariableDefinitions) != 1 || vt.VariableDefinitions[0].Name != "title" {
+		t.Errorf("unexpected variableDefinitions: %+v", vt.VariableDefinitions)
+	}
+	// Pass-through of unknown fields.
+	if raw, ok := vt.Extra["createdAt"]; !ok || string(raw) != `"2026-08-01T00:00:00Z"` {
+		t.Errorf("expected createdAt captured in Extra, got %v", vt.Extra)
+	}
+}
+
+func TestListVideoTemplates_MissingKeyReturnsEmptySlice(t *testing.T) {
+	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, 200, map[string]interface{}{})
+	})
+	templates, err := newClient(t, srv).ListVideoTemplates(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if templates == nil || len(templates) != 0 {
+		t.Errorf("expected non-nil empty slice, got %#v", templates)
+	}
+}
+
+func TestGetVideoTemplateVariables(t *testing.T) {
+	rec := &recordingHandler{}
+	srv := newServer(t, capture(t, rec, 200, map[string]interface{}{
+		"templateUid":  "vt_1",
+		"templateName": "Promo",
+		"kind":         "tsx",
+		"variables": []interface{}{
+			map[string]interface{}{
+				"name": "title", "type": "string", "defaultValue": "Hello",
+				"description": "Headline text",
+				"validation":  map[string]interface{}{"maxLength": 80},
+			},
+		},
+		"referenced": []interface{}{"title"},
+	}))
+
+	vars, err := newClient(t, srv).GetVideoTemplateVariables(context.Background(), "vt_1")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if rec.method != http.MethodGet || rec.path != "/video/templates/vt_1/variables" {
+		t.Errorf("expected GET /video/templates/vt_1/variables, got %s %s", rec.method, rec.path)
+	}
+	if vars.TemplateUID != "vt_1" || vars.TemplateName != "Promo" || vars.Kind != "tsx" {
+		t.Errorf("unexpected result: %+v", vars)
+	}
+	if len(vars.Variables) != 1 || vars.Variables[0].Name != "title" || vars.Variables[0].DefaultValue != "Hello" {
+		t.Errorf("unexpected variables: %+v", vars.Variables)
+	}
+	if len(vars.Referenced) != 1 || vars.Referenced[0] != "title" {
+		t.Errorf("unexpected referenced: %+v", vars.Referenced)
+	}
+}
+
+func TestGetVideoTemplateVariables_NotFound(t *testing.T) {
+	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, 404, map[string]string{"message": "Template not found"})
+	})
+	_, err := newClient(t, srv).GetVideoTemplateVariables(context.Background(), "missing")
+	var nf *TemplateNotFoundError
+	if !errors.As(err, &nf) {
+		t.Fatalf("expected *TemplateNotFoundError, got %T: %v", err, err)
+	}
+}
+
+func TestRenderVideo(t *testing.T) {
+	rec := &recordingHandler{}
+	srv := newServer(t, capture(t, rec, 200, map[string]interface{}{
+		"url":              "https://cdn.pictify.io/v/1.mp4",
+		"durationInFrames": 240,
+		"format":           "mp4",
+	}))
+
+	res, err := newClient(t, srv).RenderVideo(context.Background(), &RenderVideoOptions{
+		TemplateID: "vt_1",
+		Variables:  map[string]interface{}{"title": "Welcome, Maya!"},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if rec.method != http.MethodPost || rec.path != "/video/templates/vt_1/render" {
+		t.Errorf("expected POST /video/templates/vt_1/render, got %s %s", rec.method, rec.path)
+	}
+	// format defaults to mp4.
+	if rec.body["format"] != "mp4" {
+		t.Errorf("format = %v, want mp4", rec.body["format"])
+	}
+	vars, ok := rec.body["variables"].(map[string]interface{})
+	if !ok || vars["title"] != "Welcome, Maya!" {
+		t.Errorf("variables = %v", rec.body["variables"])
+	}
+	if res.URL != "https://cdn.pictify.io/v/1.mp4" || res.DurationInFrames != 240 || res.Format != "mp4" {
+		t.Errorf("unexpected result: %+v", res)
+	}
+}
+
+func TestRenderVideo_GIFFormatAndEmptyVariables(t *testing.T) {
+	rec := &recordingHandler{}
+	srv := newServer(t, capture(t, rec, 200, map[string]interface{}{
+		"url": "https://cdn.pictify.io/v/1.gif", "durationInFrames": 120, "format": "gif",
+	}))
+
+	res, err := newClient(t, srv).RenderVideo(context.Background(), &RenderVideoOptions{
+		TemplateID: "vt_1",
+		Format:     VideoFormatGIF,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if rec.body["format"] != "gif" {
+		t.Errorf("format = %v, want gif", rec.body["format"])
+	}
+	// variables defaults to {} (present, empty) so the backend gets an object.
+	v, ok := rec.body["variables"].(map[string]interface{})
+	if !ok || len(v) != 0 {
+		t.Errorf("expected empty variables object, got %v", rec.body["variables"])
+	}
+	if res.Format != "gif" {
+		t.Errorf("format = %q", res.Format)
+	}
+}
+
+func TestRenderVideo_PathEscaped(t *testing.T) {
+	rec := &recordingHandler{}
+	srv := newServer(t, capture(t, rec, 200, map[string]interface{}{
+		"url": "u", "durationInFrames": 1, "format": "mp4",
+	}))
+
+	_, err := newClient(t, srv).RenderVideo(context.Background(), &RenderVideoOptions{
+		TemplateID: "weird id/with spaces",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.HasPrefix(rec.path, "/video/templates/") || !strings.HasSuffix(rec.path, "/render") {
+		t.Errorf("unexpected escaped path: %s", rec.path)
+	}
+	if !strings.Contains(rec.path, "weird id/with spaces") {
+		t.Errorf("expected decoded id in path, got %s", rec.path)
+	}
+}
+
+func TestRenderVideo_NotBoundByClientTimeout(t *testing.T) {
+	// The client-wide timeout is far shorter than the server's response time;
+	// the render must still succeed because video calls use their own
+	// long per-call timeout.
+	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		writeJSON(t, w, 200, map[string]interface{}{
+			"url": "u", "durationInFrames": 1, "format": "mp4",
+		})
+	})
+
+	c := NewClient("k", WithBaseURL(srv.URL), WithMaxRetries(0), WithTimeout(50*time.Millisecond))
+	res, err := c.RenderVideo(context.Background(), &RenderVideoOptions{TemplateID: "vt_1"})
+	if err != nil {
+		t.Fatalf("expected long video timeout to apply, got error: %v", err)
+	}
+	if res.URL != "u" {
+		t.Errorf("url = %q", res.URL)
+	}
+}
+
+func TestRenderVideo_PerCallTimeout(t *testing.T) {
+	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		writeJSON(t, w, 200, map[string]interface{}{
+			"url": "u", "durationInFrames": 1, "format": "mp4",
+		})
+	})
+
+	_, err := newClient(t, srv).RenderVideo(context.Background(), &RenderVideoOptions{
+		TemplateID: "vt_1",
+		Timeout:    50 * time.Millisecond,
+	})
+	var te *TimeoutError
+	if !errors.As(err, &te) {
+		t.Fatalf("expected *TimeoutError, got %T: %v", err, err)
+	}
+}
+
+func TestRenderVideo_ContextDeadlineStillWins(t *testing.T) {
+	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		writeJSON(t, w, 200, map[string]interface{}{
+			"url": "u", "durationInFrames": 1, "format": "mp4",
+		})
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err := newClient(t, srv).RenderVideo(ctx, &RenderVideoOptions{TemplateID: "vt_1"})
+	var te *TimeoutError
+	if !errors.As(err, &te) {
+		t.Fatalf("expected *TimeoutError, got %T: %v", err, err)
+	}
+}
+
+func TestRenderVideo_QuotaError(t *testing.T) {
+	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, 429, map[string]string{"message": "Video render quota exceeded", "code": "quota_exceeded"})
+	})
+	_, err := newClient(t, srv).RenderVideo(context.Background(), &RenderVideoOptions{TemplateID: "vt_1"})
+	var qe *QuotaExceededError
+	if !errors.As(err, &qe) {
+		t.Fatalf("expected *QuotaExceededError, got %T: %v", err, err)
+	}
+}
+
+func TestGenerateVideoTemplate(t *testing.T) {
+	rec := &recordingHandler{}
+	srv := newServer(t, capture(t, rec, 200, map[string]interface{}{
+		"template": map[string]interface{}{
+			"uid": "vt_new", "name": "Launch teaser", "kind": "tsx",
+			"width": 1920, "height": 1080, "fps": 30, "durationInFrames": 300,
+			"status": "draft",
+		},
+		"previewUrl": "https://cdn.pictify.io/preview.png",
+	}))
+
+	res, err := newClient(t, srv).GenerateVideoTemplate(context.Background(), &GenerateVideoTemplateOptions{
+		Prompt:          "Product launch teaser for a coffee brand",
+		Width:           1920,
+		Height:          1080,
+		DurationSeconds: 10,
+		BrandColor:      "#6633ff",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if rec.method != http.MethodPost || rec.path != "/video/templates/generate" {
+		t.Errorf("expected POST /video/templates/generate, got %s %s", rec.method, rec.path)
+	}
+	if rec.body["prompt"] != "Product launch teaser for a coffee brand" {
+		t.Errorf("prompt = %v", rec.body["prompt"])
+	}
+	if rec.body["width"] != float64(1920) || rec.body["height"] != float64(1080) {
+		t.Errorf("dimensions wrong: %v x %v", rec.body["width"], rec.body["height"])
+	}
+	if rec.body["durationSeconds"] != float64(10) {
+		t.Errorf("durationSeconds = %v", rec.body["durationSeconds"])
+	}
+	if rec.body["brandColor"] != "#6633ff" {
+		t.Errorf("brandColor = %v", rec.body["brandColor"])
+	}
+	if res.Template.UID != "vt_new" || res.Template.Status != "draft" {
+		t.Errorf("unexpected template: %+v", res.Template)
+	}
+	if res.PreviewURL != "https://cdn.pictify.io/preview.png" {
+		t.Errorf("previewUrl = %q", res.PreviewURL)
+	}
+}
+
+func TestGenerateVideoTemplate_SendsExplicitDefaults(t *testing.T) {
+	// The documented default is 8s at 1080x1080, but the backend's own
+	// durationSeconds default is 5 — the SDK must send the defaults
+	// explicitly rather than omitting the fields.
+	rec := &recordingHandler{}
+	srv := newServer(t, capture(t, rec, 200, map[string]interface{}{
+		"template":   map[string]interface{}{"uid": "vt_new"},
+		"previewUrl": nil,
+	}))
+
+	res, err := newClient(t, srv).GenerateVideoTemplate(context.Background(), &GenerateVideoTemplateOptions{
+		Prompt: "Minimal prompt",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if rec.body["width"] != float64(1080) || rec.body["height"] != float64(1080) {
+		t.Errorf("expected explicit 1080x1080 defaults, got %v x %v", rec.body["width"], rec.body["height"])
+	}
+	if rec.body["durationSeconds"] != float64(8) {
+		t.Errorf("durationSeconds = %v, want explicit 8", rec.body["durationSeconds"])
+	}
+	if _, leaked := rec.body["brandColor"]; leaked {
+		t.Error("body must not contain brandColor when unset")
+	}
+	// null previewUrl decodes to "".
+	if res.PreviewURL != "" {
+		t.Errorf("previewUrl = %q, want empty", res.PreviewURL)
+	}
+}
+
+func TestCreateVideoTemplate_Defaults(t *testing.T) {
+	rec := &recordingHandler{}
+	srv := newServer(t, capture(t, rec, 200, map[string]interface{}{
+		"template": map[string]interface{}{
+			"uid": "vt_created", "name": "My Scene", "kind": "tsx",
+			"width": 1080, "height": 1080, "fps": 30, "durationInFrames": 240,
+			"status": "draft",
+		},
+	}))
+
+	tsx := "export const schema = z.object({}); export default () => null;"
+	tmpl, err := newClient(t, srv).CreateVideoTemplate(context.Background(), &CreateVideoTemplateOptions{
+		Name: "My Scene",
+		TSX:  tsx,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if rec.method != http.MethodPost || rec.path != "/video/templates" {
+		t.Errorf("expected POST /video/templates, got %s %s", rec.method, rec.path)
+	}
+	if rec.body["name"] != "My Scene" || rec.body["tsx"] != tsx {
+		t.Errorf("name/tsx wrong: %v / %v", rec.body["name"], rec.body["tsx"])
+	}
+	if rec.body["kind"] != "tsx" {
+		t.Errorf("kind = %v, want tsx", rec.body["kind"])
+	}
+	if rec.body["status"] != "draft" {
+		t.Errorf("status = %v, want draft", rec.body["status"])
+	}
+	// Defaults: 1080x1080, 30fps, 8s -> 240 frames.
+	if rec.body["width"] != float64(1080) || rec.body["height"] != float64(1080) {
+		t.Errorf("dimensions wrong: %v x %v", rec.body["width"], rec.body["height"])
+	}
+	if rec.body["fps"] != float64(30) {
+		t.Errorf("fps = %v, want 30", rec.body["fps"])
+	}
+	if rec.body["durationInFrames"] != float64(240) {
+		t.Errorf("durationInFrames = %v, want 240", rec.body["durationInFrames"])
+	}
+	// durationSeconds is an SDK-level input, never sent on the wire.
+	if _, leaked := rec.body["durationSeconds"]; leaked {
+		t.Error("body must not contain 'durationSeconds'")
+	}
+	// {template} envelope unwrapped.
+	if tmpl.UID != "vt_created" || tmpl.Status != "draft" {
+		t.Errorf("unexpected template: %+v", tmpl)
+	}
+}
+
+func TestCreateVideoTemplate_RoundsDurationInFrames(t *testing.T) {
+	rec := &recordingHandler{}
+	srv := newServer(t, capture(t, rec, 200, map[string]interface{}{
+		"template": map[string]interface{}{"uid": "vt_created"},
+	}))
+
+	_, err := newClient(t, srv).CreateVideoTemplate(context.Background(), &CreateVideoTemplateOptions{
+		Name:            "Fractional",
+		TSX:             "scene",
+		FPS:             24,
+		DurationSeconds: 2.51,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// round(2.51 * 24) = round(60.24) = 60.
+	if rec.body["fps"] != float64(24) {
+		t.Errorf("fps = %v, want 24", rec.body["fps"])
+	}
+	if rec.body["durationInFrames"] != float64(60) {
+		t.Errorf("durationInFrames = %v, want 60", rec.body["durationInFrames"])
+	}
+}
+
+func TestCreateVideoTemplate_CompileGate422(t *testing.T) {
+	// The compile gate rejects invalid tsx with the compiler errors and saves
+	// nothing. The REAL backend sends {errors: [...]} with NO message key —
+	// those strings are the fix instructions, so they join into the message
+	// (and stay available raw on RenderError.Errors).
+	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, 422, map[string]interface{}{
+			"errors": []interface{}{
+				"TS2304: Cannot find name 'Sequnce'.",
+				"schema field 'title' is missing a default",
+			},
+		})
+	})
+	_, err := newClient(t, srv).CreateVideoTemplate(context.Background(), &CreateVideoTemplateOptions{
+		Name: "Broken",
+		TSX:  "not tsx",
+	})
+	var re *RenderError
+	if !errors.As(err, &re) {
+		t.Fatalf("expected *RenderError, got %T: %v", err, err)
+	}
+	want := "TS2304: Cannot find name 'Sequnce'.; schema field 'title' is missing a default"
+	if re.Message != want {
+		t.Errorf("expected joined compile errors as message, got %q", re.Message)
+	}
+	compileErrs, ok := re.Errors.([]interface{})
+	if !ok || len(compileErrs) != 2 || compileErrs[0] != "TS2304: Cannot find name 'Sequnce'." {
+		t.Errorf("expected compiler errors carried on Errors, got %v", re.Errors)
+	}
+}
+
+// -----------------------------------------------------------------------------
 // Transport behavior: retries, network errors, context cancellation, body strip
 // -----------------------------------------------------------------------------
 
@@ -919,6 +1350,33 @@ func TestContextCancellation(t *testing.T) {
 	var te *TimeoutError
 	if !errors.As(err, &te) {
 		t.Fatalf("expected *TimeoutError on context deadline, got %T: %v", err, err)
+	}
+}
+
+func TestClientTimeout_NeverRetried(t *testing.T) {
+	// Generation endpoints are billed, non-idempotent POSTs — the server
+	// keeps rendering (and meters) after the client aborts, so each retry of
+	// a timed-out call could bill another render. Exactly ONE request must be
+	// made even with retries configured.
+	var calls int32
+	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		time.Sleep(300 * time.Millisecond)
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"url":"u"}`))
+	})
+
+	c := NewClient("k", WithBaseURL(srv.URL), WithMaxRetries(2), WithTimeout(50*time.Millisecond))
+	_, err := c.RenderHTML(context.Background(), &RenderHTMLOptions{HTML: "<div>x</div>"})
+	var te *TimeoutError
+	if !errors.As(err, &te) {
+		t.Fatalf("expected *TimeoutError, got %T: %v", err, err)
+	}
+	// A would-be retry fires after the 1s backoff — wait past it to prove no
+	// second request is ever made.
+	time.Sleep(1200 * time.Millisecond)
+	if n := atomic.LoadInt32(&calls); n != 1 {
+		t.Errorf("expected exactly 1 request on client timeout, got %d", n)
 	}
 }
 

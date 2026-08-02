@@ -53,6 +53,11 @@ The SDK talks to the Pictify API at `https://api.pictify.io`. Every call sends `
 | `GetTemplate` | `GET /templates/{uid}` | `*Template` (unwrapped) |
 | `ListTemplates` | `GET /templates` | `*TemplateList` `{Templates, Pagination}` |
 | `CreateTemplate` | `POST /templates` | `*Template` (unwrapped) |
+| `ListVideoTemplates` | `GET /video/templates` | `[]VideoTemplate` (unwrapped) |
+| `GetVideoTemplateVariables` | `GET /video/templates/{uid}/variables` | `*VideoTemplateVariables` |
+| `RenderVideo` | `POST /video/templates/{uid}/render` | `*RenderVideoResult` `{URL, DurationInFrames, Format}` |
+| `GenerateVideoTemplate` | `POST /video/templates/generate` | `*GenerateVideoTemplateResult` `{Template, PreviewURL}` |
+| `CreateVideoTemplate` | `POST /video/templates` | `*VideoTemplate` (unwrapped) |
 
 ## Render an image from HTML
 
@@ -223,6 +228,64 @@ fmt.Printf("page %d of %d (%d total)\n",
 ```
 
 `Template` keys by `UID` (not `id`) and declares variables in `VariableDefinitions`. Any unknown engine-specific fields are preserved in `Template.Extra` (a `map[string]json.RawMessage`).
+
+## Video templates
+
+Video templates render MP4 (or animated GIF) server-side. Renders are LONG
+requests — the request waits for the finished file, up to a few minutes — so
+video calls do **not** use the client-wide timeout (`WithTimeout`, default
+30s). Each call has its own long default (`RenderVideo`: 5m;
+`GenerateVideoTemplate` / `CreateVideoTemplate`: 3m), overridable per call via
+the `Timeout` option field; a `ctx` deadline can always cancel sooner.
+
+```go
+// Find a video template and see what variables it takes.
+templates, err := client.ListVideoTemplates(ctx)
+if err != nil {
+    log.Fatal(err)
+}
+vars, err := client.GetVideoTemplateVariables(ctx, templates[0].UID)
+if err != nil {
+    log.Fatal(err)
+}
+for _, v := range vars.Variables {
+    fmt.Printf("  - %s (%s), default %v\n", v.Name, v.Type, v.DefaultValue)
+}
+
+// Render it. Waits for the finished file; consumes one video credit.
+video, err := client.RenderVideo(ctx, &pictify.RenderVideoOptions{
+    TemplateID: templates[0].UID,
+    Variables:  map[string]interface{}{"title": "Welcome, Maya!"},
+    Format:     pictify.VideoFormatMP4, // or VideoFormatGIF (15fps, ≤720px wide)
+})
+if err != nil {
+    log.Fatal(err)
+}
+fmt.Println(video.URL, video.DurationInFrames, video.Format)
+
+// Generate a new draft template from a prompt (30-60s; metered as one render).
+gen, err := client.GenerateVideoTemplate(ctx, &pictify.GenerateVideoTemplateOptions{
+    Prompt:     "Product launch teaser for a coffee brand",
+    BrandColor: "#6633ff",
+})
+if err != nil {
+    log.Fatal(err)
+}
+fmt.Println(gen.Template.UID, gen.PreviewURL)
+
+// Or upload a Remotion scene you wrote. The tsx passes a compile gate BEFORE
+// anything is saved: invalid source is rejected with 422 (*RenderError, the
+// compiler errors in .Errors) and nothing is created — retries are safe.
+tmpl, err := client.CreateVideoTemplate(ctx, &pictify.CreateVideoTemplateOptions{
+    Name: "My Scene",
+    TSX:  sceneSource, // exports a zod `schema` + default React component
+    // Width/Height default 1080x1080, FPS 30, DurationSeconds 8.
+})
+if err != nil {
+    log.Fatal(err)
+}
+fmt.Println(tmpl.UID) // status "draft"
+```
 
 ## Error handling
 
