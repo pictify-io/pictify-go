@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1118,7 +1119,10 @@ func TestGenerateVideoTemplate(t *testing.T) {
 	}
 }
 
-func TestGenerateVideoTemplate_OmitsUnsetOptionals(t *testing.T) {
+func TestGenerateVideoTemplate_SendsExplicitDefaults(t *testing.T) {
+	// The documented default is 8s at 1080x1080, but the backend's own
+	// durationSeconds default is 5 — the SDK must send the defaults
+	// explicitly rather than omitting the fields.
 	rec := &recordingHandler{}
 	srv := newServer(t, capture(t, rec, 200, map[string]interface{}{
 		"template":   map[string]interface{}{"uid": "vt_new"},
@@ -1131,10 +1135,14 @@ func TestGenerateVideoTemplate_OmitsUnsetOptionals(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	for _, key := range []string{"width", "height", "durationSeconds", "brandColor"} {
-		if _, leaked := rec.body[key]; leaked {
-			t.Errorf("body must not contain %q when unset", key)
-		}
+	if rec.body["width"] != float64(1080) || rec.body["height"] != float64(1080) {
+		t.Errorf("expected explicit 1080x1080 defaults, got %v x %v", rec.body["width"], rec.body["height"])
+	}
+	if rec.body["durationSeconds"] != float64(8) {
+		t.Errorf("durationSeconds = %v, want explicit 8", rec.body["durationSeconds"])
+	}
+	if _, leaked := rec.body["brandColor"]; leaked {
+		t.Error("body must not contain brandColor when unset")
 	}
 	// null previewUrl decodes to "".
 	if res.PreviewURL != "" {
@@ -1218,11 +1226,15 @@ func TestCreateVideoTemplate_RoundsDurationInFrames(t *testing.T) {
 
 func TestCreateVideoTemplate_CompileGate422(t *testing.T) {
 	// The compile gate rejects invalid tsx with the compiler errors and saves
-	// nothing — the SDK surfaces them on RenderError.Errors.
+	// nothing. The REAL backend sends {errors: [...]} with NO message key —
+	// those strings are the fix instructions, so they join into the message
+	// (and stay available raw on RenderError.Errors).
 	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(t, w, 422, map[string]interface{}{
-			"message": "Template failed to compile",
-			"errors":  []interface{}{"TS2304: Cannot find name 'Sequnce'."},
+			"errors": []interface{}{
+				"TS2304: Cannot find name 'Sequnce'.",
+				"schema field 'title' is missing a default",
+			},
 		})
 	})
 	_, err := newClient(t, srv).CreateVideoTemplate(context.Background(), &CreateVideoTemplateOptions{
@@ -1233,8 +1245,12 @@ func TestCreateVideoTemplate_CompileGate422(t *testing.T) {
 	if !errors.As(err, &re) {
 		t.Fatalf("expected *RenderError, got %T: %v", err, err)
 	}
+	want := "TS2304: Cannot find name 'Sequnce'.; schema field 'title' is missing a default"
+	if re.Message != want {
+		t.Errorf("expected joined compile errors as message, got %q", re.Message)
+	}
 	compileErrs, ok := re.Errors.([]interface{})
-	if !ok || len(compileErrs) != 1 || compileErrs[0] != "TS2304: Cannot find name 'Sequnce'." {
+	if !ok || len(compileErrs) != 2 || compileErrs[0] != "TS2304: Cannot find name 'Sequnce'." {
 		t.Errorf("expected compiler errors carried on Errors, got %v", re.Errors)
 	}
 }
@@ -1334,6 +1350,33 @@ func TestContextCancellation(t *testing.T) {
 	var te *TimeoutError
 	if !errors.As(err, &te) {
 		t.Fatalf("expected *TimeoutError on context deadline, got %T: %v", err, err)
+	}
+}
+
+func TestClientTimeout_NeverRetried(t *testing.T) {
+	// Generation endpoints are billed, non-idempotent POSTs — the server
+	// keeps rendering (and meters) after the client aborts, so each retry of
+	// a timed-out call could bill another render. Exactly ONE request must be
+	// made even with retries configured.
+	var calls int32
+	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		time.Sleep(300 * time.Millisecond)
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"url":"u"}`))
+	})
+
+	c := NewClient("k", WithBaseURL(srv.URL), WithMaxRetries(2), WithTimeout(50*time.Millisecond))
+	_, err := c.RenderHTML(context.Background(), &RenderHTMLOptions{HTML: "<div>x</div>"})
+	var te *TimeoutError
+	if !errors.As(err, &te) {
+		t.Fatalf("expected *TimeoutError, got %T: %v", err, err)
+	}
+	// A would-be retry fires after the 1s backoff — wait past it to prove no
+	// second request is ever made.
+	time.Sleep(1200 * time.Millisecond)
+	if n := atomic.LoadInt32(&calls); n != 1 {
+		t.Errorf("expected exactly 1 request on client timeout, got %d", n)
 	}
 }
 

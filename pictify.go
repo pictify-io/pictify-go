@@ -1049,13 +1049,14 @@ type GenerateVideoTemplateOptions struct {
 	// (required, max 2000 chars).
 	Prompt string
 
-	// Width is the canvas width in pixels (default: 1080).
+	// Width is the canvas width in pixels (default: 1080, sent explicitly).
 	Width int
 
-	// Height is the canvas height in pixels (default: 1080).
+	// Height is the canvas height in pixels (default: 1080, sent explicitly).
 	Height int
 
-	// DurationSeconds is the video length in seconds, 1-60 (default: 8).
+	// DurationSeconds is the video length in seconds, 1-60 (default: 8, sent
+	// explicitly — the backend's own default is 5s).
 	DurationSeconds float64
 
 	// BrandColor is an optional brand color (hex) to build the palette around.
@@ -1085,17 +1086,27 @@ type GenerateVideoTemplateResult struct {
 //
 // POST /video/templates/generate — returns {template, previewUrl}.
 func (c *Client) GenerateVideoTemplate(ctx context.Context, opts *GenerateVideoTemplateOptions) (*GenerateVideoTemplateResult, error) {
+	// Explicit defaults: the documented default is 8s at 1080x1080, but the
+	// backend's own durationSeconds default is 5 — omitting the fields would
+	// silently produce a different video than the docs promise.
+	width := opts.Width
+	if width <= 0 {
+		width = 1080
+	}
+	height := opts.Height
+	if height <= 0 {
+		height = 1080
+	}
+	durationSeconds := opts.DurationSeconds
+	if durationSeconds <= 0 {
+		durationSeconds = 8
+	}
+
 	body := map[string]interface{}{
-		"prompt": opts.Prompt,
-	}
-	if opts.Width > 0 {
-		body["width"] = opts.Width
-	}
-	if opts.Height > 0 {
-		body["height"] = opts.Height
-	}
-	if opts.DurationSeconds > 0 {
-		body["durationSeconds"] = opts.DurationSeconds
+		"prompt":          opts.Prompt,
+		"width":           width,
+		"height":          height,
+		"durationSeconds": durationSeconds,
 	}
 	if opts.BrandColor != "" {
 		body["brandColor"] = opts.BrandColor
@@ -1258,7 +1269,9 @@ func (c *Client) videoHTTPClient(timeout time.Duration) *http.Client {
 
 // doRequest makes a raw HTTP request with auth headers, retrying on 5xx /
 // network failures with exponential backoff. 4xx responses are returned for
-// typed mapping by the caller and are never retried.
+// typed mapping by the caller and are never retried. Client-side timeouts are
+// never retried either — generation endpoints are billed, non-idempotent
+// POSTs and the server meters the render even after the client aborts.
 func (c *Client) doRequest(ctx context.Context, hc *http.Client, method, path string, body []byte) (*http.Response, error) {
 	var lastErr error
 
@@ -1279,22 +1292,28 @@ func (c *Client) doRequest(ctx context.Context, hc *http.Client, method, path st
 
 		resp, err := hc.Do(req)
 		if err != nil {
-			// Surface context cancellation/deadline as a TimeoutError; other
-			// transport failures as a NetworkError.
+			// Real context cancellation surfaces immediately as a TimeoutError.
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, &TimeoutError{
 					PictifyError: PictifyError{Message: ctxErr.Error()},
 					Err:          ctxErr,
 				}
 			}
-			if errors.Is(err, context.DeadlineExceeded) {
-				lastErr = &TimeoutError{
+			// A client-side TIMEOUT (http.Client.Timeout expiry) is NEVER
+			// retried. Generation endpoints are billed, non-idempotent POSTs,
+			// and the server keeps rendering (and meters the result) after the
+			// client aborts — retrying a timed-out render can bill the account
+			// up to maxRetries+1 times for one call. A timeout means "still
+			// working", not "failed": surface it immediately. Genuine network
+			// errors (connection refused, DNS) stay retryable below.
+			var uerr *url.Error
+			if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &uerr) && uerr.Timeout()) {
+				return nil, &TimeoutError{
 					PictifyError: PictifyError{Message: err.Error()},
 					Err:          err,
 				}
-			} else {
-				lastErr = &NetworkError{Err: err}
 			}
+			lastErr = &NetworkError{Err: err}
 			if attempt < c.maxRetries {
 				if !sleepCtx(ctx, backoff(attempt)) {
 					return nil, ctxTimeoutErr(ctx)

@@ -1,6 +1,9 @@
 package pictify
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // Error types for the Pictify SDK.
 //
@@ -153,9 +156,28 @@ type apiErrorBody struct {
 	Details    map[string]interface{} `json:"-"`
 }
 
+// joinStringErrors joins an errors value that is a non-empty list of strings
+// with "; ". Any other shape (field-level objects, mixed types) returns "".
+func joinStringErrors(errs interface{}) string {
+	list, ok := errs.([]interface{})
+	if !ok || len(list) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(list))
+	for _, e := range list {
+		s, ok := e.(string)
+		if !ok {
+			return ""
+		}
+		parts = append(parts, s)
+	}
+	return strings.Join(parts, "; ")
+}
+
 // createErrorFromResponse maps an HTTP error response to a typed PictifyError.
 //
-// Message precedence: body.error -> body.message -> statusText.
+// Message precedence: body.error -> body.message -> joined string errors ->
+// statusText.
 func createErrorFromResponse(statusCode int, body *apiErrorBody, statusText string) error {
 	if body == nil {
 		body = &apiErrorBody{}
@@ -164,6 +186,13 @@ func createErrorFromResponse(statusCode int, body *apiErrorBody, statusText stri
 	message := body.Error
 	if message == "" {
 		message = body.Message
+	}
+	if message == "" {
+		// The video compile gate returns 422 {errors: ["..."]} with no
+		// message/error key — those strings ARE the fix instructions, so
+		// join them into the message rather than falling back to the
+		// status text.
+		message = joinStringErrors(body.Errors)
 	}
 	if message == "" {
 		message = statusText
