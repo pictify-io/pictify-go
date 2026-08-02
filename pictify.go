@@ -35,6 +35,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -53,6 +54,14 @@ const (
 	FormatPDF  ImageFormat = "pdf"
 )
 
+// VideoFormat is an output format for video template renders.
+type VideoFormat string
+
+const (
+	VideoFormatMP4 VideoFormat = "mp4"
+	VideoFormatGIF VideoFormat = "gif"
+)
+
 // GIFQuality is a GIF quality preset accepted by the /gif endpoint.
 type GIFQuality string
 
@@ -68,11 +77,21 @@ const DefaultBaseURL = "https://api.pictify.io"
 // DefaultTimeout is the default per-request timeout.
 const DefaultTimeout = 30 * time.Second
 
+// DefaultVideoRenderTimeout is the default per-call timeout for RenderVideo.
+// Video renders legitimately run for minutes, so video calls do NOT use the
+// client-wide timeout (DefaultTimeout); see RenderVideoOptions.Timeout.
+const DefaultVideoRenderTimeout = 5 * time.Minute
+
+// DefaultVideoAuthoringTimeout is the default per-call timeout for
+// GenerateVideoTemplate and CreateVideoTemplate (AI generation takes 30-60s;
+// the create compile gate bundles the scene server-side).
+const DefaultVideoAuthoringTimeout = 3 * time.Minute
+
 // DefaultMaxRetries is the default number of retries for 5xx/network failures.
 const DefaultMaxRetries = 3
 
 // sdkVersion is reported in the User-Agent header.
-const sdkVersion = "1.0.0"
+const sdkVersion = "1.1.0"
 
 // Client is the Pictify API client.
 type Client struct {
@@ -100,6 +119,11 @@ func WithHTTPClient(client *http.Client) ClientOption {
 }
 
 // WithTimeout sets the per-request timeout on the client's HTTP client.
+//
+// Video template calls (RenderVideo / GenerateVideoTemplate /
+// CreateVideoTemplate) do NOT use this timeout — they run for minutes and use
+// their own per-call defaults, overridable via the Timeout field on their
+// options structs (and always cancellable earlier through ctx).
 func WithTimeout(timeout time.Duration) ClientOption {
 	return func(c *Client) {
 		c.httpClient.Timeout = timeout
@@ -831,6 +855,346 @@ func (c *Client) CreateTemplate(ctx context.Context, opts *CreateTemplateOptions
 }
 
 // -----------------------------------------------------------------------------
+// Video templates
+// -----------------------------------------------------------------------------
+
+// VideoTemplate is the video template information returned by
+// ListVideoTemplates / GenerateVideoTemplate / CreateVideoTemplate.
+//
+// Unknown pass-through fields the API returns are preserved in Extra.
+type VideoTemplate struct {
+	// UID is the unique video template ID.
+	UID string `json:"uid"`
+	// Name is the template name.
+	Name string `json:"name,omitempty"`
+	// Kind is "timeline" (studio-built) or "tsx" (Remotion scene). Both
+	// render identically.
+	Kind string `json:"kind,omitempty"`
+	// Width is the canvas width in pixels.
+	Width int `json:"width,omitempty"`
+	// Height is the canvas height in pixels.
+	Height int `json:"height,omitempty"`
+	// FPS is the frame rate.
+	FPS int `json:"fps,omitempty"`
+	// DurationInFrames is the video length in frames (seconds x fps).
+	DurationInFrames int `json:"durationInFrames,omitempty"`
+	// PosterURL is the poster/preview image URL, when available.
+	PosterURL string `json:"posterUrl,omitempty"`
+	// Status is the template status (e.g. "draft").
+	Status string `json:"status,omitempty"`
+	// VariableDefinitions holds the structured variable definitions.
+	VariableDefinitions []TemplateVariableDefinition `json:"variableDefinitions,omitempty"`
+	// Extra holds any additional pass-through fields the API returns.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+// videoTemplateAlias avoids infinite recursion in UnmarshalJSON for
+// VideoTemplate.
+type videoTemplateAlias VideoTemplate
+
+// UnmarshalJSON decodes a VideoTemplate, capturing any unknown fields into
+// Extra so nothing the API returns is lost.
+func (t *VideoTemplate) UnmarshalJSON(data []byte) error {
+	var alias videoTemplateAlias
+	if err := json.Unmarshal(data, &alias); err != nil {
+		return err
+	}
+	*t = VideoTemplate(alias)
+
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	for _, known := range []string{
+		"uid", "name", "kind", "width", "height", "fps", "durationInFrames",
+		"posterUrl", "status", "variableDefinitions",
+	} {
+		delete(raw, known)
+	}
+	if len(raw) > 0 {
+		t.Extra = raw
+	}
+	return nil
+}
+
+// videoTemplateEnvelope is the {template: {...}} wrapper returned by
+// GenerateVideoTemplate / CreateVideoTemplate.
+type videoTemplateEnvelope struct {
+	Template VideoTemplate `json:"template"`
+}
+
+// videoTemplatesEnvelope is the {templates: [...]} wrapper returned by
+// ListVideoTemplates.
+type videoTemplatesEnvelope struct {
+	Templates []VideoTemplate `json:"templates"`
+}
+
+// ListVideoTemplates lists the video templates in your account.
+//
+// GET /video/templates — unwraps the {templates} envelope.
+func (c *Client) ListVideoTemplates(ctx context.Context) ([]VideoTemplate, error) {
+	var envelope videoTemplatesEnvelope
+	if err := c.do(ctx, http.MethodGet, "/video/templates", nil, &envelope); err != nil {
+		return nil, err
+	}
+	if envelope.Templates == nil {
+		return []VideoTemplate{}, nil
+	}
+	return envelope.Templates, nil
+}
+
+// VideoTemplateVariables describes a video template's variables — what you can
+// set when rendering it (GET /video/templates/:uid/variables).
+type VideoTemplateVariables struct {
+	// TemplateUID is the video template UID.
+	TemplateUID string `json:"templateUid"`
+	// TemplateName is the video template name.
+	TemplateName string `json:"templateName"`
+	// Kind is "timeline" or "tsx".
+	Kind string `json:"kind"`
+	// Variables holds the structured variable definitions.
+	Variables []TemplateVariableDefinition `json:"variables"`
+	// Referenced lists every variable name the document actually references.
+	Referenced []string `json:"referenced"`
+}
+
+// GetVideoTemplateVariables gets a video template's variable definitions —
+// what you can set when rendering it. Call before RenderVideo to know what to
+// pass; omitted variables render their defaults.
+//
+// GET /video/templates/:uid/variables.
+func (c *Client) GetVideoTemplateVariables(ctx context.Context, uid string) (*VideoTemplateVariables, error) {
+	path := "/video/templates/" + url.PathEscape(uid) + "/variables"
+
+	var result VideoTemplateVariables
+	if err := c.do(ctx, http.MethodGet, path, nil, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// RenderVideoOptions are the parameters for rendering a video template
+// (POST /video/templates/:uid/render).
+type RenderVideoOptions struct {
+	// TemplateID is the UID of the video template to render (required). Use
+	// ListVideoTemplates to find one.
+	TemplateID string
+
+	// Variables are key-value pairs injected into the template; omitted
+	// variables render their defaults. Unknown names are rejected (422).
+	Variables map[string]interface{}
+
+	// Format is the output format (default: mp4). "gif" is a
+	// palette-optimised animated GIF capped at 15fps / 720px wide — the same
+	// render, encoded for places an MP4 cannot autoplay.
+	Format VideoFormat
+
+	// Timeout is the per-call timeout (default: DefaultVideoRenderTimeout,
+	// 5m). Video renders run for minutes, so the client-wide timeout does not
+	// apply to this call; ctx can still cancel earlier.
+	Timeout time.Duration
+}
+
+// RenderVideoResult is the result of a video render (RenderVideo).
+type RenderVideoResult struct {
+	// URL is the hosted URL of the finished file.
+	URL string `json:"url"`
+	// DurationInFrames is the length of the rendered video in frames.
+	DurationInFrames int `json:"durationInFrames"`
+	// Format is what was actually produced: "mp4" or "gif".
+	Format string `json:"format"`
+}
+
+// RenderVideo renders a video template to MP4 — or an animated GIF — with
+// variables. The request WAITS for the finished file (up to a few minutes) and
+// returns its hosted URL. Each render consumes one video credit.
+//
+// POST /video/templates/:uid/render — returns {url, durationInFrames, format}.
+// The call uses its own long per-call timeout (opts.Timeout, default 5m)
+// instead of the client-wide one; pass a ctx with a deadline to cancel sooner.
+func (c *Client) RenderVideo(ctx context.Context, opts *RenderVideoOptions) (*RenderVideoResult, error) {
+	format := string(opts.Format)
+	if format == "" {
+		format = string(VideoFormatMP4)
+	}
+
+	variables := opts.Variables
+	if variables == nil {
+		variables = map[string]interface{}{}
+	}
+
+	body := map[string]interface{}{
+		"variables": variables,
+		"format":    format,
+	}
+
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = DefaultVideoRenderTimeout
+	}
+
+	path := "/video/templates/" + url.PathEscape(opts.TemplateID) + "/render"
+
+	var result RenderVideoResult
+	if err := c.doWithClient(ctx, c.videoHTTPClient(timeout), http.MethodPost, path, body, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// GenerateVideoTemplateOptions are the parameters for AI-generating a video
+// template (POST /video/templates/generate).
+type GenerateVideoTemplateOptions struct {
+	// Prompt describes what the video is for, with any mood/style guidance
+	// (required, max 2000 chars).
+	Prompt string
+
+	// Width is the canvas width in pixels (default: 1080).
+	Width int
+
+	// Height is the canvas height in pixels (default: 1080).
+	Height int
+
+	// DurationSeconds is the video length in seconds, 1-60 (default: 8).
+	DurationSeconds float64
+
+	// BrandColor is an optional brand color (hex) to build the palette around.
+	BrandColor string
+
+	// Timeout is the per-call timeout (default: DefaultVideoAuthoringTimeout,
+	// 3m). Generation takes 30-60s, so the client-wide timeout does not apply
+	// to this call; ctx can still cancel earlier.
+	Timeout time.Duration
+}
+
+// GenerateVideoTemplateResult is the result of GenerateVideoTemplate.
+type GenerateVideoTemplateResult struct {
+	// Template is the saved draft template.
+	Template VideoTemplate `json:"template"`
+	// PreviewURL is a rendered preview frame of the generated scene ("" when
+	// unavailable).
+	PreviewURL string `json:"previewUrl"`
+}
+
+// GenerateVideoTemplate generates a new video template from a prompt using AI.
+//
+// The service designs a motion brief, writes the scene as code, compiles it,
+// renders preview frames and reviews them visually — then saves a draft
+// template whose texts, colors and optional image are editable variables.
+// Takes 30-60 seconds; metered as one render.
+//
+// POST /video/templates/generate — returns {template, previewUrl}.
+func (c *Client) GenerateVideoTemplate(ctx context.Context, opts *GenerateVideoTemplateOptions) (*GenerateVideoTemplateResult, error) {
+	body := map[string]interface{}{
+		"prompt": opts.Prompt,
+	}
+	if opts.Width > 0 {
+		body["width"] = opts.Width
+	}
+	if opts.Height > 0 {
+		body["height"] = opts.Height
+	}
+	if opts.DurationSeconds > 0 {
+		body["durationSeconds"] = opts.DurationSeconds
+	}
+	if opts.BrandColor != "" {
+		body["brandColor"] = opts.BrandColor
+	}
+
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = DefaultVideoAuthoringTimeout
+	}
+
+	var result GenerateVideoTemplateResult
+	if err := c.doWithClient(ctx, c.videoHTTPClient(timeout), http.MethodPost, "/video/templates/generate", body, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// CreateVideoTemplateOptions are the parameters for uploading a Remotion scene
+// as a video template (POST /video/templates).
+type CreateVideoTemplateOptions struct {
+	// Name is the template name shown in the dashboard (required).
+	Name string
+
+	// TSX is the complete single-file Remotion scene source (required). It
+	// must export a zod `schema` (flat fields with defaults — they become the
+	// template's variables) and a default React component; imports are
+	// limited to `remotion`, `react` and `zod`.
+	TSX string
+
+	// Width is the canvas width in pixels (default: 1080).
+	Width int
+
+	// Height is the canvas height in pixels (default: 1080).
+	Height int
+
+	// FPS is the frame rate (default: 30).
+	FPS int
+
+	// DurationSeconds is the video length in seconds (default: 8). The SDK
+	// sends durationInFrames = round(DurationSeconds x FPS).
+	DurationSeconds float64
+
+	// Timeout is the per-call timeout (default: DefaultVideoAuthoringTimeout,
+	// 3m). The compile gate bundles the scene server-side, so the client-wide
+	// timeout does not apply to this call; ctx can still cancel earlier.
+	Timeout time.Duration
+}
+
+// CreateVideoTemplate uploads a Remotion scene you wrote as a new draft video
+// template.
+//
+// The source passes a compile gate BEFORE anything is saved: invalid tsx is
+// rejected with 422 (*RenderError, compiler errors in Errors) and NOTHING is
+// created, so retrying cannot litter the account with broken templates.
+//
+// POST /video/templates with kind "tsx" and status "draft" — unwraps the
+// {template} envelope.
+func (c *Client) CreateVideoTemplate(ctx context.Context, opts *CreateVideoTemplateOptions) (*VideoTemplate, error) {
+	width := opts.Width
+	if width <= 0 {
+		width = 1080
+	}
+	height := opts.Height
+	if height <= 0 {
+		height = 1080
+	}
+	fps := opts.FPS
+	if fps <= 0 {
+		fps = 30
+	}
+	durationSeconds := opts.DurationSeconds
+	if durationSeconds <= 0 {
+		durationSeconds = 8
+	}
+
+	body := map[string]interface{}{
+		"name":             opts.Name,
+		"kind":             "tsx",
+		"tsx":              opts.TSX,
+		"width":            width,
+		"height":           height,
+		"fps":              fps,
+		"durationInFrames": int(math.Round(durationSeconds * float64(fps))),
+		"status":           "draft",
+	}
+
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = DefaultVideoAuthoringTimeout
+	}
+
+	var envelope videoTemplateEnvelope
+	if err := c.doWithClient(ctx, c.videoHTTPClient(timeout), http.MethodPost, "/video/templates", body, &envelope); err != nil {
+		return nil, err
+	}
+	return &envelope.Template, nil
+}
+
+// -----------------------------------------------------------------------------
 // Internals
 // -----------------------------------------------------------------------------
 
@@ -840,6 +1204,12 @@ func (c *Client) CreateTemplate(ctx context.Context, opts *CreateTemplateOptions
 // values in the map are removed before sending so the backend applies its
 // defaults.
 func (c *Client) do(ctx context.Context, method, path string, body map[string]interface{}, out interface{}) error {
+	return c.doWithClient(ctx, c.httpClient, method, path, body, out)
+}
+
+// doWithClient is do with an explicit HTTP client, so long-running calls
+// (video renders) can use a longer per-call timeout than the client-wide one.
+func (c *Client) doWithClient(ctx context.Context, hc *http.Client, method, path string, body map[string]interface{}, out interface{}) error {
 	var payload []byte
 	if body != nil {
 		stripNil(body)
@@ -850,7 +1220,7 @@ func (c *Client) do(ctx context.Context, method, path string, body map[string]in
 		payload = b
 	}
 
-	resp, err := c.doRequest(ctx, method, path, payload)
+	resp, err := c.doRequest(ctx, hc, method, path, payload)
 	if err != nil {
 		return err
 	}
@@ -874,10 +1244,22 @@ func (c *Client) do(ctx context.Context, method, path string, body map[string]in
 	return nil
 }
 
+// videoHTTPClient returns a shallow copy of the configured HTTP client with
+// its Timeout raised to timeout. Video renders and template generation
+// legitimately run for minutes; reusing the client-wide Timeout (30s by
+// default) would abort them mid-render. The copy shares the base client's
+// Transport, so connection pooling is preserved, and callers can still cancel
+// earlier — or enforce a stricter deadline — through ctx.
+func (c *Client) videoHTTPClient(timeout time.Duration) *http.Client {
+	hc := *c.httpClient
+	hc.Timeout = timeout
+	return &hc
+}
+
 // doRequest makes a raw HTTP request with auth headers, retrying on 5xx /
 // network failures with exponential backoff. 4xx responses are returned for
 // typed mapping by the caller and are never retried.
-func (c *Client) doRequest(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
+func (c *Client) doRequest(ctx context.Context, hc *http.Client, method, path string, body []byte) (*http.Response, error) {
 	var lastErr error
 
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
@@ -895,7 +1277,7 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body []byte
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", "pictify-go/"+sdkVersion)
 
-		resp, err := c.httpClient.Do(req)
+		resp, err := hc.Do(req)
 		if err != nil {
 			// Surface context cancellation/deadline as a TimeoutError; other
 			// transport failures as a NetworkError.

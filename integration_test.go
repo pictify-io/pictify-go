@@ -17,6 +17,9 @@
 //	                       Template-dependent tests skip when unset.
 //	PICTIFY_BASE_URL     - override the API base URL (defaults to the SDK
 //	                       default, https://api.pictify.io).
+//	PICTIFY_VIDEO_TEMPLATE_ID - a real VIDEO template UID. RenderVideo runs
+//	                       only when set (it takes minutes and consumes one
+//	                       video credit per run).
 //
 // Every test calls t.Skip(...) when PICTIFY_API_KEY is empty so the suite is a
 // no-op in CI without credentials. These make real network calls and create
@@ -308,6 +311,91 @@ func TestIntegration_RenderBatchAndResults(t *testing.T) {
 		t.Errorf("unexpected batch status: %q", results.Status)
 	}
 	t.Logf("[integration] GetBatchResults -> status:%s completed:%d", results.Status, results.CompletedItems)
+}
+
+// --- ListVideoTemplates ---
+
+func TestIntegration_ListVideoTemplates(t *testing.T) {
+	client := integrationClient(t)
+
+	templates, err := client.ListVideoTemplates(testCtx(t))
+	if err != nil {
+		t.Fatalf("ListVideoTemplates failed: %v", err)
+	}
+	t.Logf("[integration] ListVideoTemplates -> %d templates", len(templates))
+}
+
+// --- GetVideoTemplateVariables (first listed video template) ---
+
+func TestIntegration_GetVideoTemplateVariables(t *testing.T) {
+	client := integrationClient(t)
+
+	templates, err := client.ListVideoTemplates(testCtx(t))
+	if err != nil {
+		t.Fatalf("ListVideoTemplates failed: %v", err)
+	}
+	if len(templates) == 0 {
+		t.Skip("no video templates in the account; skipping variables test")
+	}
+
+	vars, err := client.GetVideoTemplateVariables(testCtx(t), templates[0].UID)
+	if err != nil {
+		t.Fatalf("GetVideoTemplateVariables failed: %v", err)
+	}
+	if vars.TemplateUID != templates[0].UID {
+		t.Errorf("expected templateUid %q, got %q", templates[0].UID, vars.TemplateUID)
+	}
+	t.Logf("[integration] GetVideoTemplateVariables -> %s: %d variables, %d referenced",
+		vars.TemplateUID, len(vars.Variables), len(vars.Referenced))
+}
+
+// --- CreateVideoTemplate compile gate (rejects, saves NOTHING — safe to run) ---
+
+func TestIntegration_CreateVideoTemplate_CompileGate(t *testing.T) {
+	client := integrationClient(t)
+
+	_, err := client.CreateVideoTemplate(testCtx(t), &CreateVideoTemplateOptions{
+		Name: "Go SDK compile-gate probe " + time.Now().Format(time.RFC3339Nano),
+		TSX:  "this is definitely not valid tsx {",
+	})
+	if err == nil {
+		t.Fatal("expected the compile gate to reject invalid tsx")
+	}
+	var re *RenderError
+	if !errors.As(err, &re) {
+		t.Fatalf("expected *RenderError from the compile gate, got %T: %v", err, err)
+	}
+	t.Logf("[integration] compile gate -> %v", err)
+}
+
+// --- RenderVideo (opt-in: takes minutes, consumes one video credit) ---
+
+func TestIntegration_RenderVideo(t *testing.T) {
+	client := integrationClient(t)
+	id := os.Getenv("PICTIFY_VIDEO_TEMPLATE_ID")
+	if id == "" {
+		t.Skip("PICTIFY_VIDEO_TEMPLATE_ID not set; skipping video render (consumes a video credit)")
+	}
+
+	// Video renders run minutes — use the SDK's long per-call default, with a
+	// ctx that outlives it.
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultVideoRenderTimeout+30*time.Second)
+	defer cancel()
+
+	res, err := client.RenderVideo(ctx, &RenderVideoOptions{TemplateID: id})
+	if err != nil {
+		t.Fatalf("RenderVideo failed: %v", err)
+	}
+	if !urlRE.MatchString(res.URL) {
+		t.Errorf("expected a real video URL, got %q", res.URL)
+	}
+	if res.DurationInFrames <= 0 {
+		t.Errorf("expected durationInFrames > 0, got %d", res.DurationInFrames)
+	}
+	if res.Format != "mp4" {
+		t.Errorf("expected format mp4, got %q", res.Format)
+	}
+	t.Logf("[integration] RenderVideo -> %s (%d frames, %s)", res.URL, res.DurationInFrames, res.Format)
 }
 
 // --- Error path: typed TemplateNotFoundError against the real API ---

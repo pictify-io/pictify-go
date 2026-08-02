@@ -17,7 +17,8 @@ import "fmt"
 //	422          -> *RenderError (validation; carries Errors)
 //	429          -> *QuotaExceededError when code == "quota_exceeded", else *RateLimitError
 //	other 4xx    -> *RenderError
-//	5xx          -> *ServerError
+//	5xx          -> *ServerError (incl. 501 = video rendering not configured
+//	                on the server)
 //
 // All typed errors embed PictifyError, so callers can match either the
 // concrete type or the base type with errors.As.
